@@ -39,7 +39,7 @@ jobs:
           make -j$(nproc)
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: zwrt-f7615mv30-images
           path: zwrt/bin/targets/zte/zx279133/*f7615mv30*
