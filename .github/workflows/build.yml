@@ -1,0 +1,46 @@
+name: Build ZWRT F7615MV30
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/share/boost
+          df -h /
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib g++-multilib git libgnutls28-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev zlib1g-dev lld llvm lrzsz genisoimage msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo node-uglify upx-ucl unzip vim wget xmlto xxd zstd file perl bc time xz-utils
+          sudo update-alternatives --install /usr/bin/awk awk /usr/bin/gawk 10
+          sudo update-alternatives --set awk /usr/bin/gawk
+
+      - name: Clone ZWRT
+        run: git clone --depth 1 -b next https://github.com/fxfall/ZWRT.git zwrt
+
+      - name: Feeds
+        run: cd zwrt && ./scripts/feeds update -a && ./scripts/feeds install -a
+
+      - name: Config
+        run: |
+          cd zwrt
+          printf '%s\n' 'CONFIG_TARGET_zte=y' 'CONFIG_TARGET_zte_zx279133=y' 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' > .config
+          make defconfig
+
+      - name: Build
+        run: |
+          cd zwrt
+          make download -j$(nproc)
+          make -j$(nproc)
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-f7615mv30-images
+          path: zwrt/bin/targets/zte/zx279133/*f7615mv30*
+          retention-days: 30
