@@ -21,7 +21,9 @@ jobs:
           sudo update-alternatives --set awk /usr/bin/gawk
 
       - name: Clone ZWRT
-        run: git clone --depth 1 -b next https://github.com/fxfall/ZWRT.git zwrt
+        run: |
+          git clone --depth 1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          git -C zwrt log -1 --format='%h %ad %s' --date=iso
 
       - name: Feeds
         run: cd zwrt && ./scripts/feeds update -a && ./scripts/feeds install -a
@@ -29,8 +31,9 @@ jobs:
       - name: Config
         run: |
           cd zwrt
-          printf '%s\n' 'CONFIG_TARGET_zte=y' 'CONFIG_TARGET_zte_zx279133=y' 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' > .config
+          printf '%s\n' 'CONFIG_TARGET_zte=y' 'CONFIG_TARGET_zte_zx279133=y' 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' > .config
           make defconfig
+          grep -E 'INITRAMFS|SQUASHFS|MULTI_PROFILE' .config
 
       - name: Build
         run: |
@@ -38,9 +41,17 @@ jobs:
           make download -j$(nproc)
           make -j$(nproc)
 
+      - name: List images
+        run: ls -lh zwrt/bin/targets/zte/zx279133/*f7615mv30*
+
       - name: Upload
         uses: actions/upload-artifact@v6
         with:
           name: zwrt-f7615mv30-images
-          path: zwrt/bin/targets/zte/zx279133/*f7615mv30*
+          if-no-files-found: error
+          path: |
+            zwrt/bin/targets/zte/zx279133/*f7615mv30-initramfs.itb
+            zwrt/bin/targets/zte/zx279133/*f7615mv30-squashfs-sysupgrade.bin
+            zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest
+            zwrt/bin/targets/zte/zx279133/sha256sums
           retention-days: 30
