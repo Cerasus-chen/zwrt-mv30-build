@@ -28,18 +28,69 @@ jobs:
       - name: Feeds
         run: cd zwrt && ./scripts/feeds update -a && ./scripts/feeds install -a
 
+      - name: Theme fixup
+        run: |
+          cd zwrt
+          echo "=== footstrap 包是否在 feed 中 ==="
+          test -f feeds/luci/themes/luci-theme-footstrap/Makefile || { echo "::error::feed 中无 luci-theme-footstrap"; exit 1; }
+          echo "=== 原始 design 引用 ==="
+          grep -rn 'luci-theme-design' feeds/ package/ target/ 2>/dev/null | head -30 || true
+          # 只替换 design 这一个 token；保留 Makefile 续行结构，其他主题一律不动
+          grep -rl 'luci-theme-design' feeds/ package/ target/ 2>/dev/null \
+            | xargs -r sed -i -e 's/+luci-theme-design/+luci-theme-footstrap/g' \
+                             -e 's/CONFIG_PACKAGE_luci-theme-design=y/CONFIG_PACKAGE_luci-theme-footstrap=y/g'
+          echo "=== 替换后残留 ==="
+          grep -rn 'luci-theme-design' feeds/ package/ target/ 2>/dev/null || echo "design 引用已清除"
+
+          # 设为出厂默认主题：footstrap 的 uci-defaults 用 set_opt 不覆盖已存在的 mediaurlbase
+          CONF=feeds/luci/modules/luci-base/root/etc/config/luci
+          sed -i 's#option mediaurlbase /luci-static/bootstrap#option mediaurlbase /luci-static/footstrap#' "$CONF"
+          python3 - "$CONF" <<'PY'
+          import sys
+          p = sys.argv[1]
+          lines = open(p).read().splitlines()
+          if not any('Footstrap' in l for l in lines):
+              out = []
+              for l in lines:
+                  out.append(l)
+                  if l.strip() == 'config internal themes':
+                      out.append("\toption Footstrap '/luci-static/footstrap'")
+              open(p, 'w').write('\n'.join(out) + '\n')
+          PY
+          echo "=== 出厂默认主题配置 ==="
+          grep -n -E 'mediaurlbase|Footstrap' "$CONF"
+          grep -q 'option mediaurlbase /luci-static/footstrap' "$CONF" || { echo "::error::默认主题未写入"; exit 1; }
+
       - name: Config
         run: |
           cd zwrt
-          printf '%s\n' 'CONFIG_TARGET_zte=y' 'CONFIG_TARGET_zte_zx279133=y' 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' > .config
+          printf '%s\n' \
+            'CONFIG_TARGET_zte=y' \
+            'CONFIG_TARGET_zte_zx279133=y' \
+            'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y' \
+            'CONFIG_TARGET_ROOTFS_INITRAMFS=y' \
+            'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
+            'CONFIG_PACKAGE_luci-theme-footstrap=y' \
+            '# CONFIG_PACKAGE_luci-theme-design is not set' \
+            > .config
           make defconfig
-          grep -E 'INITRAMFS|SQUASHFS|MULTI_PROFILE' .config
+          echo "=== 最终主题配置 ==="
+          grep -E 'CONFIG_PACKAGE_luci-theme' .config
+          grep -q '^CONFIG_PACKAGE_luci-theme-footstrap=y' .config || { echo "::error::footstrap 未启用"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-theme-design=y' .config && { echo "::error::design 仍被拉入"; exit 1; } || true
 
       - name: Build
         run: |
           cd zwrt
           make download -j$(nproc)
           make -j$(nproc)
+
+      - name: List LuCI packages
+        run: |
+          echo "=== 主题 ==="
+          grep -i '^luci-theme' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
+          echo "=== 全部 LuCI 包 ==="
+          grep -i '^luci' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
 
       - name: List images
         run: ls -lh zwrt/bin/targets/zte/zx279133/*f7615mv30*
