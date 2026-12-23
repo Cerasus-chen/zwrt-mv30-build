@@ -20,6 +20,11 @@ jobs:
           sudo update-alternatives --install /usr/bin/awk awk /usr/bin/gawk 10
           sudo update-alternatives --set awk /usr/bin/gawk
 
+      - name: Setup Node for dashboard
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - name: Clone ZWRT
         run: |
           git clone --depth 1 -b next https://github.com/fxfall/ZWRT.git zwrt
@@ -50,20 +55,42 @@ jobs:
               open(p, 'w').write('\n'.join(out) + '\n')
           PY
           grep -q 'option mediaurlbase /luci-static/footstrap' "$CONF" || { echo "::error::默认主题未写入"; exit 1; }
+          echo "=== design 残留 ==="
+          grep -rn 'luci-theme-design' feeds/ package/ target/ 2>/dev/null || echo "design 引用已清除"
 
-      - name: Add EasyTier packages
+      - name: Add extra packages
         run: |
           cd zwrt
+          # ---------- 1. EasyTier ----------
           rm -rf /tmp/easytier-src
           git clone --depth 1 https://github.com/EasyTier/luci-app-easytier.git /tmp/easytier-src
-          # 三个包目录必须同级，且 version.mk 在它们的上一层（Makefile 用 ../version.mk）
           cp -a /tmp/easytier-src/luci-app-easytier /tmp/easytier-src/easytier /tmp/easytier-src/easytier-noweb package/
           cp -a /tmp/easytier-src/version.mk package/version.mk
-          echo "=== 包与依赖自检 ==="
-          ls -ld package/luci-app-easytier package/easytier package/easytier-noweb package/version.mk
           grep 'LUCI_DEPENDS' package/luci-app-easytier/Makefile
-          grep 'EASYTIER_VERSION' package/version.mk
           test -f feeds/luci/modules/luci-compat/Makefile || { echo "::error::feed 缺少 luci-compat"; exit 1; }
+
+          # ---------- 2. sing-box 核心（feed 自检 + 兜底） ----------
+          if ! grep -rq 'PKG_NAME:=sing-box' feeds/packages/net/ package/feeds/packages/ 2>/dev/null; then
+            echo "::warning::feed 中未发现 sing-box，从 immortalwrt/packages 单 commit 补包"
+            git init -q /tmp/iwpkg
+            git -C /tmp/iwpkg remote add origin https://github.com/immortalwrt/packages.git
+            git -C /tmp/iwpkg fetch --depth 1 -q origin 3f37537ae8f410bd300852330a0e540d71c70a95
+            git -C /tmp/iwpkg checkout FETCH_HEAD -- net/sing-box
+            cp -a /tmp/iwpkg/net/sing-box package/sing-box
+          fi
+          echo "=== sing-box 包定义 ==="
+          grep -rn 'PKG_NAME:=sing-box' feeds/packages/net/ package/feeds/packages/ package/sing-box/ 2>/dev/null | head -5
+
+          # ---------- 3. luci-app-sing-box + dashboard ----------
+          rm -rf package/luci-app-sing-box
+          git clone --depth 1 https://github.com/lauyv/luci-app-sing-box.git package/luci-app-sing-box
+          rm -rf package/luci-app-sing-box/.git
+          npm install -g pnpm@11.20.0
+          bash package/luci-app-sing-box/dashboard/build.sh
+          echo "=== 包自检 ==="
+          test -s package/luci-app-sing-box/htdocs/luci-static/sing-box/dashboard/index.html || { echo "::error::dashboard 未生成"; exit 1; }
+          grep 'LUCI_DEPENDS' package/luci-app-sing-box/Makefile
+          ls -ld package/luci-app-easytier package/easytier package/luci-app-sing-box package/version.mk
 
       - name: Config
         run: |
@@ -81,14 +108,18 @@ jobs:
             'CONFIG_PACKAGE_luci-compat=y' \
             'CONFIG_PACKAGE_kmod-tun=y' \
             'CONFIG_EASYTIER_INCLUDE_WEBCONSOLE=y' \
+            'CONFIG_PACKAGE_sing-box=y' \
+            'CONFIG_PACKAGE_luci-app-sing-box=y' \
             > .config
           make defconfig
-          echo "=== 主题 / EasyTier 配置 ==="
-          grep -E 'CONFIG_PACKAGE_luci-theme|easytier|kmod-tun|luci-compat|EASYTIER' .config
-          grep -q '^CONFIG_PACKAGE_luci-app-easytier=y' .config || { echo "::error::luci-app-easytier 未启用"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_easytier=y' .config || { echo "::error::easytier 核心包未启用"; exit 1; }
+          echo "=== 主题 / EasyTier / sing-box 配置 ==="
+          grep -E 'CONFIG_PACKAGE_luci-theme|easytier|sing-box|kmod-tun|luci-compat|EASYTIER|SING_BOX' .config
           grep -q '^CONFIG_PACKAGE_luci-theme-footstrap=y' .config || { echo "::error::footstrap 未启用"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-theme-design=y' .config && { echo "::error::design 仍被拉入"; exit 1; } || true
+          grep -q '^CONFIG_PACKAGE_luci-app-easytier=y' .config || { echo "::error::luci-app-easytier 未启用"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_easytier=y' .config || { echo "::error::easytier 核心包未启用"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_sing-box=y' .config || { echo "::error::sing-box 未启用（检查 golang 版本/依赖）"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-sing-box=y' .config || { echo "::error::luci-app-sing-box 未启用（检查 LUCI_DEPENDS 是否齐）"; exit 1; }
 
       - name: Build
         run: |
@@ -96,12 +127,12 @@ jobs:
           make download -j$(nproc)
           make -j$(nproc)
 
-      - name: List LuCI packages
+      - name: List packages
         run: |
           echo "=== 主题 ==="
           grep -i '^luci-theme' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
-          echo "=== EasyTier / 依赖 ==="
-          grep -iE '^(luci-app-easytier|luci-compat|easytier|kmod-tun)' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
+          echo "=== EasyTier / sing-box / 依赖 ==="
+          grep -iE '^(luci-app-easytier|luci-compat|easytier|kmod-tun|sing-box|luci-app-sing-box|rpcd|jshn|jsonfilter|flock)' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
           echo "=== 全部 LuCI 包 ==="
           grep -i '^luci' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
 
