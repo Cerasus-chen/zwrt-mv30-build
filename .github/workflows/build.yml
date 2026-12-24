@@ -85,7 +85,7 @@ jobs:
         make defconfig
         echo "===== 关键配置项核对 ====="
         grep -E '^CONFIG_(TARGET_zte|TARGET_.*DEVICE|PACKAGE_(luci-app-openclash|luci-app-easytier|luci-theme-footstrap|luci-theme-design|luci-compat|kmod-tun|kmod-fs-|e2fsprogs|dosfstools|exfat-|xfs-|ntfs-3g|block-mount|iperf3|libiperf3))' .config || true
-        grep 'luci-theme-design' .config || true
+        grep -E 'luci-theme-design|RUBY_ENABLE_YJIT|RUST_TOOLCHAIN|PACKAGE_rust' .config || true
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
