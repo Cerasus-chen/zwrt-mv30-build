@@ -20,7 +20,7 @@ jobs:
           sudo update-alternatives --install /usr/bin/awk awk /usr/bin/gawk 10
           sudo update-alternatives --set awk /usr/bin/gawk
 
-      # 只为 node --check 校验官方产物，不再用 pnpm/vite 构建 dashboard
+      # 不再用 pnpm/vite 构建 dashboard，Node 仅供 node --check 校验官方产物
       - name: Setup Node for dashboard
         uses: actions/setup-node@v4
         with:
@@ -62,7 +62,7 @@ jobs:
       - name: Add extra packages
         run: |
           cd zwrt
-          # ---------- 1. EasyTier ----------
+          # ---------- 1. EasyTier 三包 + version.mk（同级平铺）----------
           rm -rf /tmp/easytier-src
           git clone --depth 1 https://github.com/EasyTier/luci-app-easytier.git /tmp/easytier-src
           cp -a /tmp/easytier-src/luci-app-easytier /tmp/easytier-src/easytier /tmp/easytier-src/easytier-noweb package/
@@ -70,22 +70,28 @@ jobs:
           grep 'LUCI_DEPENDS' package/luci-app-easytier/Makefile
           test -f feeds/luci/modules/luci-compat/Makefile || { echo "::error::feed 缺少 luci-compat"; exit 1; }
 
-          # ---------- 2. luci-app-sing-box ----------
+          # ---------- 2. luci-app-sing-box（只取 Makefile / root / panel，不本地 build）----------
           rm -rf package/luci-app-sing-box
           git clone --depth 1 https://github.com/lauyv/luci-app-sing-box.git package/luci-app-sing-box
           rm -rf package/luci-app-sing-box/.git
 
-          # 用上游官方预构建 dist 替代本地 vite build（Vite 8/Rolldown 产物会压坏 axios 段）
+          # ---------- 3. dashboard：官方预构建 dist 替代本地 vite build ----------
+          # Vite 8 / Rolldown 产物会压坏 axios getAdapter 段（SyntaxError: Unexpected token ':'）
+          # zip 自带 dist/ 顶层，必须把 dist/. 铺到 dashboard/ 根目录，否则 index.html 落到 dashboard/dist/
           D=package/luci-app-sing-box/htdocs/luci-static/sing-box/dashboard
-          mkdir -p "$D"
+          rm -rf "$D" /tmp/zb-extract
+          mkdir -p "$D" /tmp/zb-extract
           curl -fsSL --retry 3 -o /tmp/zb-dist.zip \
             https://github.com/Zephyruso/zashboard/releases/download/v3.22.0/dist-no-fonts.zip
-          unzip -q -o /tmp/zb-dist.zip -d "$D"
+          unzip -q -o /tmp/zb-dist.zip -d /tmp/zb-extract
+          test -s /tmp/zb-extract/dist/index.html || { echo "::error::zip 里没有 dist/index.html"; exit 1; }
+          cp -a /tmp/zb-extract/dist/. "$D/"
           rm -f "$D"/sw.js "$D"/registerSW.js "$D"/manifest*.webmanifest
           test -s "$D/index.html" || { echo "::error::官方 dist 未落地"; exit 1; }
-          for f in "$D"/assets/*.js; do node --check "$f" || { echo "::error::产物 JS 语法非法: $f"; exit 1; }; done
-          echo "=== 产物自检 ==="
+          for f in "$D"/assets/*.js; do node --input-type=module --check < "$f" || { echo "::error::产物 JS 语法非法: $f"; exit 1; }; done
+          echo "=== 产物自检（hash 应与 index-C_dzcJW9.js 不同）==="
           grep -oE '(src|href)="[^"]*"' "$D/index.html" | head
+          ls -la "$D/assets" | head
 
           echo "=== 包自检 ==="
           grep 'LUCI_DEPENDS' package/luci-app-sing-box/Makefile
