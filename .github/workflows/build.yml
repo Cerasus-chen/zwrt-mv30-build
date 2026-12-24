@@ -20,12 +20,6 @@ jobs:
           sudo update-alternatives --install /usr/bin/awk awk /usr/bin/gawk 10
           sudo update-alternatives --set awk /usr/bin/gawk
 
-      # 不再用 pnpm/vite 构建 dashboard，Node 仅供 node --check 校验官方产物
-      - name: Setup Node for dashboard
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
       - name: Clone ZWRT
         run: |
           git clone --depth 1 -b next https://github.com/fxfall/ZWRT.git zwrt
@@ -70,32 +64,25 @@ jobs:
           grep 'LUCI_DEPENDS' package/luci-app-easytier/Makefile
           test -f feeds/luci/modules/luci-compat/Makefile || { echo "::error::feed 缺少 luci-compat"; exit 1; }
 
-          # ---------- 2. luci-app-sing-box（只取 Makefile / root / panel，不本地 build）----------
-          rm -rf package/luci-app-sing-box
-          git clone --depth 1 https://github.com/lauyv/luci-app-sing-box.git package/luci-app-sing-box
-          rm -rf package/luci-app-sing-box/.git
-
-          # ---------- 3. dashboard：官方预构建 dist 替代本地 vite build ----------
-          # Vite 8 / Rolldown 产物会压坏 axios getAdapter 段（SyntaxError: Unexpected token ':'）
-          # zip 自带 dist/ 顶层，必须把 dist/. 铺到 dashboard/ 根目录，否则 index.html 落到 dashboard/dist/
-          D=package/luci-app-sing-box/htdocs/luci-static/sing-box/dashboard
-          rm -rf "$D" /tmp/zb-extract
-          mkdir -p "$D" /tmp/zb-extract
-          curl -fsSL --retry 3 -o /tmp/zb-dist.zip \
-            https://github.com/Zephyruso/zashboard/releases/download/v3.22.0/dist-no-fonts.zip
-          unzip -q -o /tmp/zb-dist.zip -d /tmp/zb-extract
-          test -s /tmp/zb-extract/dist/index.html || { echo "::error::zip 里没有 dist/index.html"; exit 1; }
-          cp -a /tmp/zb-extract/dist/. "$D/"
-          rm -f "$D"/sw.js "$D"/registerSW.js "$D"/manifest*.webmanifest
-          test -s "$D/index.html" || { echo "::error::官方 dist 未落地"; exit 1; }
-          for f in "$D"/assets/*.js; do node --input-type=module --check < "$f" || { echo "::error::产物 JS 语法非法: $f"; exit 1; }; done
-          echo "=== 产物自检（hash 应与 index-C_dzcJW9.js 不同）==="
-          grep -oE '(src|href)="[^"]*"' "$D/index.html" | head
-          ls -la "$D/assets" | head
+          # ---------- 2. OpenClash（优先 feed 自带，缺失才兜底）----------
+          MK=$(find feeds package -path '*/luci-app-openclash/Makefile' 2>/dev/null | head -1)
+          if [ -n "$MK" ]; then
+            echo "=== 使用 feed 自带 OpenClash ==="
+            echo "$MK"
+          else
+            echo "::warning::feed 中无 luci-app-openclash，从 vernesong/OpenClash 兜底补包"
+            rm -rf package/luci-app-openclash
+            git clone --depth 1 -b dev https://github.com/vernesong/OpenClash.git package/luci-app-openclash
+            rm -rf package/luci-app-openclash/.git
+          fi
+          MK=$(find feeds package -path '*/luci-app-openclash/Makefile' 2>/dev/null | head -1)
+          test -n "$MK" || { echo "::error::luci-app-openclash 包未落地"; exit 1; }
+          echo "=== OpenClash 包定义 ==="
+          grep -E '^PKG_NAME|^PKG_VERSION|^PKGARCH|^DEPENDS' "$MK"
+          grep -E 'luci-compat|kmod-nft-tproxy|dnsmasq_full_nftset' "$MK" | head -6
 
           echo "=== 包自检 ==="
-          grep 'LUCI_DEPENDS' package/luci-app-sing-box/Makefile
-          ls -ld package/luci-app-easytier package/easytier package/luci-app-sing-box package/version.mk
+          ls -ld package/luci-app-easytier package/easytier package/luci-app-sing-box package/version.mk 2>/dev/null || true
 
       - name: Config
         run: |
@@ -113,18 +100,31 @@ jobs:
             'CONFIG_PACKAGE_luci-compat=y' \
             'CONFIG_PACKAGE_kmod-tun=y' \
             'CONFIG_EASYTIER_INCLUDE_WEBCONSOLE=y' \
-            'CONFIG_PACKAGE_sing-box=y' \
-            'CONFIG_PACKAGE_luci-app-sing-box=y' \
+            'CONFIG_PACKAGE_luci-app-openclash=y' \
+            'CONFIG_PACKAGE_dnsmasq-full=y' \
+            '# CONFIG_PACKAGE_dnsmasq is not set' \
+            'CONFIG_PACKAGE_bash=y' \
+            'CONFIG_PACKAGE_ruby=y' \
+            'CONFIG_PACKAGE_ruby-yaml=y' \
+            'CONFIG_PACKAGE_curl=y' \
+            'CONFIG_PACKAGE_ca-bundle=y' \
+            'CONFIG_PACKAGE_ip-full=y' \
+            'CONFIG_PACKAGE_unzip=y' \
+            'CONFIG_PACKAGE_kmod-nft-tproxy=y' \
+            'CONFIG_PACKAGE_kmod-inet-diag=y' \
+            '# CONFIG_PACKAGE_sing-box is not set' \
+            '# CONFIG_PACKAGE_luci-app-sing-box is not set' \
             > .config
           make defconfig
-          echo "=== 主题 / EasyTier / sing-box 配置 ==="
-          grep -E 'CONFIG_PACKAGE_luci-theme|easytier|sing-box|SING_BOX|kmod-tun|luci-compat|EASYTIER' .config
+          echo "=== 主题 / EasyTier / OpenClash / 依赖配置 ==="
+          grep -E 'CONFIG_PACKAGE_(luci-theme|luci-app-easytier|easytier|luci-compat|kmod-tun|luci-app-openclash|dnsmasq|bash|ruby|ruby-yaml|curl|ca-bundle|ip-full|unzip|kmod-nft-tproxy|kmod-inet-diag|sing-box|luci-app-sing-box)|EASYTIER' .config
           grep -q '^CONFIG_PACKAGE_luci-theme-footstrap=y' .config || { echo "::error::footstrap 未启用"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-theme-design=y' .config && { echo "::error::design 仍被拉入"; exit 1; } || true
           grep -q '^CONFIG_PACKAGE_luci-app-easytier=y' .config || { echo "::error::luci-app-easytier 未启用"; exit 1; }
           grep -q '^CONFIG_PACKAGE_easytier=y' .config || { echo "::error::easytier 核心包未启用"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_sing-box=y' .config || { echo "::error::sing-box 未启用"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_luci-app-sing-box=y' .config || { echo "::error::luci-app-sing-box 未启用"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-openclash=y' .config || { echo "::error::luci-app-openclash 未启用（检查 feed 里是否有此包）"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_sing-box=y' .config && { echo "::error::sing-box 仍被拉入"; exit 1; } || true
+          grep -q '^CONFIG_PACKAGE_luci-app-sing-box=y' .config && { echo "::error::luci-app-sing-box 仍被拉入"; exit 1; } || true
 
       - name: Build
         run: |
@@ -136,8 +136,8 @@ jobs:
         run: |
           echo "=== 主题 ==="
           grep -i '^luci-theme' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
-          echo "=== EasyTier / sing-box / 依赖 ==="
-          grep -iE '^(luci-app-easytier|luci-compat|easytier|kmod-tun|sing-box|luci-app-sing-box|rpcd|jshn|jsonfilter|flock)' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
+          echo "=== EasyTier / OpenClash / 依赖 ==="
+          grep -iE '^(luci-app-easytier|luci-compat|easytier|kmod-tun|luci-app-openclash|sing-box|luci-app-sing-box|dnsmasq|bash|ruby|ruby-yaml|curl|ca-bundle|ip-full|unzip|kmod-nft-tproxy|kmod-inet-diag)' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
           echo "=== 全部 LuCI 包 ==="
           grep -i '^luci' zwrt/bin/targets/zte/zx279133/*f7615mv30.manifest || echo "(无)"
 
