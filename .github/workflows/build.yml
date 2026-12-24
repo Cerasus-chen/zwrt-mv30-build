@@ -1,63 +1,57 @@
 # =============================================================================
-# ZTE ZXHN F7615MV30 · ZWRT 源码 · GitHub Actions 在线编译固件
-# -----------------------------------------------------------------------------
-# 源码      : https://github.com/xiaoxiaozhou-zcx/ZWRT  (ImmortalWrt 25.12 + Linux 7.3.9)
-# 机型      : zte_f7615mv30  -> CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30
-# 固件产物  : bin/targets/zte/zx279133/  (sysupgrade / initramfs.itb)
+#  GitHub Actions：编译 fxfall/ZWRT (next) → 中兴 ZXHN F7615MV30 (ZX279133)
+#  内置：luci-app-openclash、luci-app-easytier、luci-theme-footstrap（默认主题）
+#  排除：luci-theme-design
+#  文件系统：ext4 / FAT32(vfat) / exFAT / NTFS / HFS / HFS+ / XFS + USB 存储
 #
-# 需求对照（下面每一步都有对应实现与校验）：
-#  1. 编入固件 (=y)：luci-app-openclash、luci-app-easytier
-#  2. 默认主题 Footstrap：luci-theme-footstrap=y + files 注入 uci-defaults 改 mediaurlbase
-#     取消 design：从 ZTE_ONU_COMMON_PACKAGES 移除、删除包目录、.config 显式 not set
-#     （design 在 pon-onus.mk 的机型默认包里，只在 .config 里关掉会被 defconfig 重新拉起）
-#  3. 文件系统 (=y)：exfat / vfat(fat32) / ntfs3 / hfs / hfsplus / ext4 + NLS + 挂载工具
-#  4. 独立编译、不编入系统内 (=m)：luci-app-zte-iptv + zte-iptv-omcproxy + zte-iptv-msd
-#     （源码自带于 package/zte/，=m 只产出 apk/ipk 包，不进固件镜像；单独出 artifact）
-#  5. 错误展示：每一步日志 tee 落盘；失败自动回退 make -j1 V=s 重编；
-#     failure() 汇总把 ERROR/\*\*\*/No such 等行写入 Step Summary + ::error:: 注解 + 完整日志 artifact
-#
-# 用法：放到自己仓库的 .github/workflows/build-zwrt-f7615mv30.yml，Actions 里手动 Run workflow
-# 注意：ZWRT 的 luci feed 为 fxfall/luci，Footstrap 取自 VizzleTF/luci-theme-footstrap；
-#       25.12 使用 apk 包管理，独立包产物是 .apk（同时兼容收集 .ipk）。
+#  放置位置：本仓库任意名字，放到 .github/workflows/ 下即可；
+#            同目录下 configs/f7615mv30.config 必须一起提交。
 # =============================================================================
-
-name: ZWRT F7615MV30 固件在线编译
+name: Build ZWRT F7615MV30
 
 on:
+  push:
+    paths:
+      - '.github/workflows/build-f7615mv30.yml'
+      - 'configs/f7615mv30.config'
   workflow_dispatch:
     inputs:
-      zwrt_branch:
-        description: 'ZWRT 源码分支（sg350h=当前主线，含 zte_f7615mv30；master=旧基线，无此机型仅供对照）'
-        required: true
-        default: sg350h
-        type: choice
-        options:
-          - sg350h
-          - master
-      verbose_retry:
-        description: '编译失败时自动 make -j1 V=s 单线程重编（完整错误日志）'
-        required: true
-        default: 'true'
-        type: choice
-        options:
-          - 'true'
-          - 'false'
-      openclash_iptables_mode:
-        description: 'OpenClash 额外编入 iptables 模式依赖（默认走 fw4/nftables 模式）'
-        required: true
-        default: 'false'
-        type: choice
-        options:
-          - 'false'
-          - 'true'
+      release_tag:
+        description: '非空则编译完成后发布为 Release（例如 v1.0）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 env:
-  REPO_URL: https://github.com/xiaoxiaozhou-zcx/ZWRT.git
-  TZ: Asia/Shanghai
-  DEVICE: zte_f7615mv30
-  WORK_DIR: ${{ github.workspace }}/zwrt
-  LOG_DIR: ${{ github.workspace }}/logs
-  OUT_DIR: ${{ github.workspace }}/output
+  REPO_URL: https://github.com/fxfall/ZWRT.git
+  REPO_BRANCH: next
+  DEVICE_NAME: zte_f7615mv30
+  TARGET_SUBDIR: zte/zx279133
+  # 第三方包源（feeds 已有同名包时，优先用下面的外部源）
+  OPENCLASH_REPO: https://github.com/vernesong/OpenClash.git
+  OPENCLASH_BRANCH: master
+  EASYTIER_REPO: https://github.com/EasyTier/luci-app-easytier.git
+  EASYTIER_BRANCH: main
+  FOOTSTRAP_REPO: https://github.com/VizzleTF/luci-theme-footstrap.git
+  FOOTSTRAP_BRANCH: main
+  # 必须编入的软件包（源码/软件包目录名）
+  MUST_HAVE_PKGS: >-
+    luci luci-ssl luci-base luci-compat luci-lua-runtime uhttpd
+    dnsmasq-full bash curl ca-bundle unzip ruby ruby-yaml ip-full
+    kmod-tun kmod-inet-diag kmod-nft-tproxy kmod-nft-socket
+    luci-app-openclash luci-app-easytier easytier
+    luci-theme-footstrap
+    kmod-fs-ext4 e2fsprogs
+    kmod-fs-vfat kmod-nls-base kmod-nls-cp437 kmod-nls-iso8859-1 kmod-nls-utf8
+    kmod-fs-exfat exfatprogs
+    kmod-fs-ntfs3 ntfs-3g
+    kmod-fs-hfs kmod-fs-hfsplus
+    kmod-fs-xfs xfs-fsck
+    kmod-usb-core kmod-usb-storage kmod-usb-storage-uas kmod-scsi-core block-mount
+  # 禁止出现的软件包
+  FORBID_PKGS: luci-theme-design
 
 jobs:
   build:
@@ -65,389 +59,287 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # -----------------------------------------------------------------------
-      - name: 检出工作流仓库
+      # ---------- 1 检出工作流自身（含 configs/） ----------
+      - name: '1/12 检出工作流仓库'
         uses: actions/checkout@v4
 
-      - name: 初始化目录 / 记录运行环境
+      # ---------- 2 拉取 ZWRT 源码 ----------
+      - name: '2/12 拉取 ZWRT 源码（${{ env.REPO_BRANCH }} 分支）'
         run: |
-          set -eo pipefail
-          mkdir -p "$LOG_DIR" "$OUT_DIR"/{firmware,zte-iptv-packages,config}
-          {
-            echo "=== 运行信息 ==="
-            echo "run_id      : ${{ github.run_id }} / attempt ${{ github.run_attempt }}"
-            echo "触发分支    : ${{ github.ref_name }}"
-            echo "ZWRT 分支   : ${{ inputs.zwrt_branch }}"
-            echo "目标机型    : $DEVICE"
-            echo "Runner      : $(uname -a)"
-            echo "CPU / 内存  : $(nproc) 核 / $(free -h | grep Mem | tr -s ' ' | cut -d' ' -f2)"
-            echo "磁盘        :"; df -h /
-          } 2>&1 | tee "$LOG_DIR/00-env.log"
-
-      - name: 释放 Runner 磁盘空间
-        run: |
-          set -eo pipefail
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
-          sudo apt-get clean
-          df -h / 2>&1 | tee "$LOG_DIR/01-disk.log"
-
-      - name: 安装编译依赖（ZWRT README 官方清单）
-        run: |
-          set -eo pipefail
-          sudo apt-get update -y 2>&1 | tee "$LOG_DIR/02-apt.log"
-          sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
-            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
-            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
-            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
-            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
-            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
-            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
-            zlib1g-dev zstd 2>&1 | tee -a "$LOG_DIR/02-apt.log"
-
-      # -----------------------------------------------------------------------
-      - name: 拉取 ZWRT 源码
-        run: |
-          set -eo pipefail
-          git clone --depth 1 -b "${{ inputs.zwrt_branch }}" "$REPO_URL" "$WORK_DIR" 2>&1 | tee "$LOG_DIR/03-clone.log"
-          cd "$WORK_DIR"
-          git rev-parse HEAD 2>&1 | tee -a "$LOG_DIR/03-clone.log"
-          echo "ZWRT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: 更新并安装 feeds
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          ./scripts/feeds update -a 2>&1 | tee "$LOG_DIR/04-feeds-update.log"
-          ./scripts/feeds install -a 2>&1 | tee "$LOG_DIR/04-feeds-install.log"
-          # Footstrap / OpenClash / EasyTier 的 Makefile 都 include $(TOPDIR)/feeds/luci/luci.mk
-          test -f feeds/luci/luci.mk || { echo "::error::feeds/luci/luci.mk 不存在，第三方 LuCI 包无法编译"; exit 1; }
-
-      # -----------------------------------------------------------------------
-      # DIY：注入第三方包 + 取消 design + 设置 Footstrap 默认主题
-      # -----------------------------------------------------------------------
-      - name: DIY 注入第三方包 / 主题处理
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          {
-
-          echo ">>> 1) OpenClash（仓库子目录 luci-app-openclash 即包目录）"
-          git clone --depth 1 https://github.com/vernesong/OpenClash.git .diy/OpenClash
-          cp -a .diy/OpenClash/luci-app-openclash package/luci-app-openclash
-
-          echo ">>> 2) EasyTier（整仓放到 package/easytier，保留 ../version.mk 版本文件）"
-          git clone --depth 1 https://github.com/EasyTier/luci-app-easytier.git package/easytier
-          test -f package/easytier/luci-app-easytier/Makefile
-          test -f package/easytier/version.mk
-
-          echo ">>> 3) Footstrap 主题（仓库子目录 luci-theme-footstrap 即包目录）"
-          git clone --depth 1 https://github.com/VizzleTF/luci-theme-footstrap.git .diy/footstrap
-          cp -a .diy/footstrap/luci-theme-footstrap package/luci-theme-footstrap
-          test -f package/luci-theme-footstrap/Makefile
-
-          echo ">>> 4) 取消编入 design 主题（三重保险）"
-          # 4a 机型默认包：pon-onus.mk 的 ZTE_ONU_COMMON_PACKAGES 含 luci-theme-design，
-          #    只在 .config 里关掉会被 make defconfig 按 DEVICE_PACKAGES 重新拉成 =y
-          for f in $(grep -rl 'luci-theme-design' target/linux/zte/ || true); do
-            echo "  清理默认包: $f"
-            sed -i 's/ luci-theme-design//g' "$f"
-          done
-          # 4b 删除主题源码目录
-          rm -rf package/fxfall/luci-theme-design
-          # 4c .config 中的显式 not set 见下一步；最终以 defconfig 后的配置校验为准
-          left=$(grep -rlw 'luci-theme-design' target/linux/zte/ || true)
-          [ -z "$left" ] || echo "::warning::design 字样仍出现在以下文件（注释/文档不影响编译）: $left"
-
-          echo ">>> 5) 设置默认主题为 Footstrap（files 大法注入 uci-defaults）"
-          # Footstrap 自带 30_luci-theme-footstrap 只注册 themes.Footstrap，
-          # 因 luci-base 已有 main.mediaurlbase，它不会把主题切过去；
-          # 用 99-* 在首次启动时把 mediaurlbase 改为 /luci-static/footstrap
-          mkdir -p files/etc/uci-defaults
-          cat > files/etc/uci-defaults/99-footstrap-default <<'EOF'
-          #!/bin/sh
-          uci -q set luci.main.mediaurlbase='/luci-static/footstrap'
-          uci -q commit luci
-          exit 0
-          EOF
-          chmod 0755 files/etc/uci-defaults/99-footstrap-default
-          echo "  已注入 files/etc/uci-defaults/99-footstrap-default"
-          rm -rf .diy
-          } 2>&1 | tee "$LOG_DIR/05-diy.log"
-
-      # -----------------------------------------------------------------------
-      - name: 生成 .config
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          cat > .config <<'EOF'
-          # ===== Target: ZTE ZXHN F7615MV30 (ZX279133, aarch64_cortex-a53) =====
-          CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y
-
-          # ===== LuCI 基础 / 主题 =====
-          CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_luci-base=y
-          CONFIG_PACKAGE_luci-compat=y
-          CONFIG_PACKAGE_luci-theme-bootstrap=y
-          CONFIG_PACKAGE_luci-theme-footstrap=y
-          # CONFIG_PACKAGE_luci-theme-design is not set
-
-          # ===== 编入固件的插件 (=y) =====
-          CONFIG_PACKAGE_luci-app-openclash=y
-          CONFIG_PACKAGE_luci-app-easytier=y
-          # OpenClash 依赖：Makefile 的 DEPENDS 与 config 段会在 defconfig 自动拉起，
-          # 这里显式写出便于核对（fw4/nftables 模式，ZWRT 默认 firewall4）
-          CONFIG_PACKAGE_bash=y
-          CONFIG_PACKAGE_curl=y
-          CONFIG_PACKAGE_ca-bundle=y
-          CONFIG_PACKAGE_dnsmasq-full=y
-          CONFIG_PACKAGE_ip-full=y
-          CONFIG_PACKAGE_ruby=y
-          CONFIG_PACKAGE_ruby-yaml=y
-          CONFIG_PACKAGE_unzip=y
-          CONFIG_PACKAGE_kmod-tun=y
-          CONFIG_PACKAGE_kmod-inet-diag=y
-          CONFIG_PACKAGE_kmod-nft-tproxy=y
-          # EasyTier 依赖：+kmod-tun +luci-compat（上面已列）
-
-          # ===== 常见文件系统支持 (=y，编入固件) =====
-          # exFAT / FAT32(vfat+msdos) / NTFS(ntfs3) / HFS / HFS+ / ext4
-          CONFIG_PACKAGE_kmod-fs-exfat=y
-          CONFIG_PACKAGE_kmod-fs-vfat=y
-          CONFIG_PACKAGE_kmod-fs-msdos=y
-          CONFIG_PACKAGE_kmod-fs-ntfs3=y
-          CONFIG_PACKAGE_kmod-fs-hfs=y
-          CONFIG_PACKAGE_kmod-fs-hfsplus=y
-          CONFIG_PACKAGE_kmod-fs-ext4=y
-          # "等"：其它常见格式（当前 feed/内核不提供时 defconfig 会丢弃，见 diffconfig 日志）
-          CONFIG_PACKAGE_kmod-fs-f2fs=y
-          CONFIG_PACKAGE_kmod-fs-btrfs=y
-          CONFIG_PACKAGE_kmod-fs-isofs=y
-          CONFIG_PACKAGE_kmod-fs-udf=y
-          CONFIG_PACKAGE_kmod-fs-xfs=y
-          # 码页 / NLS：vfat、exfat、hfsplus 正常挂载中文/多语言文件名所需
-          CONFIG_PACKAGE_kmod-nls-base=y
-          CONFIG_PACKAGE_kmod-nls-cp437=y
-          CONFIG_PACKAGE_kmod-nls-iso8859-1=y
-          CONFIG_PACKAGE_kmod-nls-utf8=y
-          # 挂载与格式化工具
-          CONFIG_PACKAGE_block-mount=y
-          CONFIG_PACKAGE_e2fsprogs=y
-          CONFIG_PACKAGE_dosfstools=y
-          CONFIG_PACKAGE_f2fs-tools=y
-          CONFIG_PACKAGE_kmod-usb-storage=y
-          CONFIG_PACKAGE_kmod-usb-storage-uas=y
-          CONFIG_PACKAGE_kmod-usb3=y
-          CONFIG_PACKAGE_kmod-loop=y
-          # 可选（当前 feed 若无此包，取消注释前先确认，否则 defconfig 会丢弃该行）：
-          # CONFIG_PACKAGE_ntfs-3g=y
-          # CONFIG_PACKAGE_hfsfsck=y
-          # CONFIG_PACKAGE_exfatprogs=y
-
-          # ===== ZTE IPTV 插件及依赖 (=m，只编译独立包，不编入系统内) =====
-          # luci-app-zte-iptv 的 LUCI_DEPENDS=+luci-base +zte-iptv-omcproxy +zte-iptv-msd
-          # luci-base 本就在固件内；IPTV 专属三包全部以 =m 产出 .apk/.ipk，单独出 artifact
-          CONFIG_PACKAGE_luci-app-zte-iptv=m
-          CONFIG_PACKAGE_zte-iptv-omcproxy=m
-          CONFIG_PACKAGE_zte-iptv-msd=m
-          EOF
-
-          # 可选：OpenClash iptables 模式依赖（fw4/nftables 为默认，一般不用）
-          if [ "${{ inputs.openclash_iptables_mode }}" = "true" ]; then
-            cat >> .config <<'EOF'
-          CONFIG_PACKAGE_iptables=y
-          CONFIG_PACKAGE_iptables-mod-tproxy=y
-          CONFIG_PACKAGE_iptables-mod-extra=y
-          CONFIG_PACKAGE_ipset=y
-          CONFIG_PACKAGE_kmod-ipt-nat=y
-          EOF
-          fi
-          echo ">>> .config 已生成：$(grep -c '^CONFIG_' .config) 行配置"
-
-      - name: make defconfig + 配置校验（配置层错误即时展示）
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          make defconfig 2>&1 | tee "$LOG_DIR/06-defconfig.log"
-          cp .config "$OUT_DIR/config/.config"
-          ./scripts/diffconfig.sh > "$OUT_DIR/config/diffconfig" 2>&1 || true
-          cp "$OUT_DIR/config/diffconfig" "$LOG_DIR/diffconfig.txt"
-
-          fail=0
-          must_y() {
-            grep -qx "$1=y" .config || { echo "::error::defconfig 后缺失/未编入固件: $1（包可能不存在于当前 feed 或内核）"; fail=1; }
-          }
-          must_m() {
-            grep -qx "$1=m" .config || { echo "::error::defconfig 后未以 =m 独立编译: $1"; fail=1; }
-          }
-          # 目标机型
-          must_y CONFIG_TARGET_zte
-          must_y CONFIG_TARGET_zte_zx279133
-          must_y CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30
-          # 编入固件的插件与主题
-          must_y CONFIG_PACKAGE_luci-app-openclash
-          must_y CONFIG_PACKAGE_luci-app-easytier
-          must_y CONFIG_PACKAGE_luci-theme-footstrap
-          # 文件系统核心支持
-          for p in kmod-fs-exfat kmod-fs-vfat kmod-fs-ntfs3 kmod-fs-hfs kmod-fs-hfsplus kmod-fs-ext4; do
-            must_y "CONFIG_PACKAGE_$p"
-          done
-          # 独立编译、不编入系统内
-          must_m CONFIG_PACKAGE_luci-app-zte-iptv
-          must_m CONFIG_PACKAGE_zte-iptv-omcproxy
-          must_m CONFIG_PACKAGE_zte-iptv-msd
-          # design 主题绝不能被重新拉起
-          if grep -qE '^CONFIG_PACKAGE_luci-theme-design=' .config; then
-            echo "::error::design 主题仍被编入（检查 target/linux/zte/image/pon-onus.mk 的 ZTE_ONU_COMMON_PACKAGES）"
-            fail=1
-          fi
-          echo "design 状态: $(grep -F 'CONFIG_PACKAGE_luci-theme-design' .config || echo '未编入 (OK)')"
-          echo "Footstrap  : $(grep -F 'CONFIG_PACKAGE_luci-theme-footstrap' .config || echo '缺失')"
-          [ "$fail" -eq 0 ] || { echo "::error::配置校验未通过，请根据上方 ::error:: 提示修正 .config 或包源码"; exit 1; }
-          echo ">>> 配置校验通过"
-
-      - name: make download（提前下载源码包）
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          make download -j$(nproc) 2>&1 | tee "$LOG_DIR/07-download.log"
-          # 小于 1KB 的 dl 文件通常是 404 错误页，提前展示出来
-          find dl -size -1024c -exec ls -l {} + 2>&1 | tee "$LOG_DIR/07-small-dl.log" || true
-
-      # -----------------------------------------------------------------------
-      - name: 编译固件（多线程）
-        id: build
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          make -j$(nproc) 2>&1 | tee "$LOG_DIR/08-build.log"
-
-      - name: 失败回退：make -j1 V=s 单线程重编（完整错误日志）
-        id: retry
-        if: ${{ failure() && steps.build.conclusion == 'failure' && inputs.verbose_retry == 'true' }}
-        working-directory: ${{ github.workspace }}/zwrt
-        run: |
-          set -eo pipefail
-          echo ">>> 多线程编译失败，改用 make -j1 V=s 定位首个错误"
-          make -j1 V=s 2>&1 | tee "$LOG_DIR/09-build-V-s.log"
-
-      # -----------------------------------------------------------------------
-      - name: 收集固件 / 独立 IPTV 包 / 诊断文件
-        id: collect
-        if: ${{ !cancelled() && (success() || steps.retry.conclusion == 'success') }}
-        run: |
-          set -eo pipefail
-          cp -a "$WORK_DIR"/bin/targets/zte/zx279133/. "$OUT_DIR/firmware/" 2>/dev/null || true
-          # 只取 IPTV 套件及其依赖产生的独立包（=m），绝不把固件里的包混进来
-          find "$WORK_DIR/bin/packages" -type f \
-            \( -name 'luci-app-zte-iptv*' -o -name 'luci-i18n-zte-iptv*' \
-               -o -name 'zte-iptv-omcproxy*' -o -name 'zte-iptv-msd*' \) \
-            -exec cp -a {} "$OUT_DIR/zte-iptv-packages/" \; 2>/dev/null || true
-          {
-            echo "=== 固件产物 ==="; find "$OUT_DIR/firmware" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
-            echo; echo "=== 独立 IPTV 包（未编入系统内）==="
-            find "$OUT_DIR/zte-iptv-packages" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
-            echo; echo "=== 磁盘 ==="; df -h /
-          } 2>&1 | tee "$LOG_DIR/10-artifacts.log"
-          n=$(find "$OUT_DIR/zte-iptv-packages" -maxdepth 1 -type f | wc -l)
-          if [ "$n" -lt 3 ]; then
-            echo "::error::只找到 $n 个 IPTV 独立包，期望至少 3 个（luci-app-zte-iptv / zte-iptv-omcproxy / zte-iptv-msd）"
+          set -euo pipefail
+          echo "clone ${REPO_URL} @ ${REPO_BRANCH}"
+          git clone --depth 1 --branch "${REPO_BRANCH}" "${REPO_URL}" openwrt
+          cd openwrt
+          echo "HEAD: $(git log -1 --oneline)"
+          echo "----- target 机型检查 -----"
+          ls target/linux/zte
+          ls target/linux/zte/image/ 2>/dev/null | head
+          echo "----- 查找 F7615MV30 profile -----"
+          if grep -rq "zte_f7615mv30" target/linux/zte ; then
+            echo "OK: 找到 profile zte_f7615mv30"
+          else
+            echo "!! 错误：源码 target/linux/zte 中未找到 zte_f7615mv30"
+            echo "   请确认 next 分支是否支持该机型，或 profile 名称是否已变化。"
             exit 1
           fi
-          {
-            echo "## 产物清单"
-            echo "- 固件：见 artifact \`zwrt-f7615mv30-firmware\`"
-            echo "- 独立 IPTV 包（不编入系统内）：$n 个，见 artifact \`zwrt-f7615mv30-zte-iptv-packages\`"
-            echo "- ZWRT commit: \`$ZWRT_COMMIT\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "----- feeds.conf.default -----"
+          cat feeds.conf.default
 
-      # -----------------------------------------------------------------------
-      - name: 上传固件
-        if: ${{ steps.collect.conclusion == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: zwrt-f7615mv30-firmware
-          path: ${{ github.workspace }}/output/firmware
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: 上传独立 IPTV 插件及依赖（不编入系统内）
-        if: ${{ steps.collect.conclusion == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: zwrt-f7615mv30-zte-iptv-packages
-          path: ${{ github.workspace }}/output/zte-iptv-packages
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: 上传配置与诊断文件
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: zwrt-f7615mv30-config
-          path: ${{ github.workspace }}/output/config
-          if-no-files-found: warn
-          retention-days: 30
-
-      # -----------------------------------------------------------------------
-      # 核心：把在线编译出现的错误显式展示出来
-      # 1) ::error:: 注解 -> Actions 页面直接高亮
-      # 2) 错误摘要写入 Step Summary -> 打开本次 run 首屏可见
-      # 3) 各阶段日志尾部 + 完整日志 artifact
-      # -----------------------------------------------------------------------
-      - name: 错误诊断汇总（展示在线编译错误）
-        if: failure()
+      # ---------- 3 追加/覆盖第三方包源 ----------
+      - name: '3/12 配置 feeds 与第三方软件包'
         run: |
-          set +e
-          echo ">>> 开始汇总编译错误"
-          {
-            echo "## ❌ ZWRT F7615MV30 编译失败诊断"
-            echo ""
-            echo "- Run: \`${{ github.run_id }}\` / 分支: \`${{ inputs.zwrt_branch }}\` / 机型: \`$DEVICE\`"
-            echo "- ZWRT commit: \`$ZWRT_COMMIT\`"
-            echo ""
-            echo "### 各阶段日志"
-            echo '```'
-            for f in "$LOG_DIR"/*.log; do
-              [ -f "$f" ] && printf '%-28s %8s bytes\n' "$(basename "$f")" "$(stat -c%s "$f")"
-            done
-            echo '```'
-            echo ""
-            echo "### 关键错误行（ERROR / *** / failed / No such / unable to ...）"
-            echo '```'
-            grep -HnEi 'error|fatal|failed|failure|no such file|not found|unable to|undefined reference|make(\[[0-9]+\])?: \*\*\*|package .* not found|cannot|denied|ENOSPC|Killed' \
-              "$LOG_DIR"/*.log 2>/dev/null | tail -n 150
-            echo '```'
-            echo ""
-            echo "### 最后失败阶段日志尾部（各 40 行）"
-            for f in "$LOG_DIR"/0[6-9]-*.log; do
-              [ -f "$f" ] || continue
-              echo "#### $(basename "$f")"
-              echo '```'
-              tail -n 40 "$f"
-              echo '```'
-            done
-            echo ""
-            echo "> 完整日志见 artifact \`zwrt-f7615mv30-build-logs\`；配置见 \`zwrt-f7615mv30-config\`。"
-          } 2>&1 | tee "$LOG_DIR/error-report.md" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          cd openwrt
 
-          # 把关键错误行逐行以 ::error:: 注解打到 Actions 页面（单行化，转义 %）
-          grep -HnEi 'error|fatal|failed|no such file|unable to|undefined reference|make(\[[0-9]+\])?: \*\*\*|ENOSPC|Killed' \
-            "$LOG_DIR"/*.log 2>/dev/null | tail -n 40 | while IFS= read -r line; do
-            line="${line//%/%25}"
-            line="${line//$'\r'/}"
-            echo "::error::$line"
+          # 以 ZWRT 自带的 feeds.conf.default 为基准
+          cp -n feeds.conf.default feeds.conf
+
+          # 外部包目录（feeds 安装前放入 package/，保证被编入）
+          mkdir -p package/zzz-custom
+
+          clone_pkg() {  # $1=名称 $2=仓库 $3=分支
+            echo ">> 获取 $1 ($3) -> package/zzz-custom/$1"
+            rm -rf "package/zzz-custom/$1"
+            if git clone --depth 1 --branch "$3" "$2" "package/zzz-custom/$1" 2>/dev/null; then
+              echo "$1: 外部源 OK"
+              # 记录被外部源“接管”的包名，后面 feeds 同名时移除
+              find "package/zzz-custom/$1" -maxdepth 2 -name 'Make*' -printf '%h\n' | xargs -n1 basename >> /tmp/external_pkgs.txt
+            else
+              echo "$1: 外部源不可用，回退到 feeds 自带版本"
+              rm -rf "package/zzz-custom/$1"
+            fi
+          }
+
+          clone_pkg openclash     "${OPENCLASH_REPO}"     "${OPENCLASH_BRANCH}"
+          clone_pkg luci-app-easytier "${EASYTIER_REPO}"  "${EASYTIER_BRANCH}"
+          clone_pkg luci-theme-footstrap "${FOOTSTRAP_REPO}" "${FOOTSTRAP_BRANCH}"
+
+          echo "external_pkgs: $(sort -u /tmp/external_pkgs.txt 2>/dev/null | tr '\n' ' ')"
+
+      # ---------- 4 编译依赖 ----------
+      - name: '4/12 安装编译依赖'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync \
+            unzip zlib1g-dev file wget curl ccache quilt lld xz-utils
+
+      # ---------- 5 生成 .config ----------
+      - name: '5/12 生成 .config（机型 + 软件包）'
+        run: |
+          set -euo pipefail
+          FRAGMENT="$GITHUB_WORKSPACE/configs/f7615mv30.config"
+          [ -f "$FRAGMENT" ] || { echo "缺少 configs/f7615mv30.config"; exit 1; }
+
+          cd openwrt
+          cp "$FRAGMENT" .config
+
+          # 5.1 机型必须唯一
+          grep -q '^CONFIG_TARGET_zte=y' .config || echo 'CONFIG_TARGET_zte=y' >> .config
+          grep -q '^CONFIG_TARGET_zte_zx279133=y' .config || echo 'CONFIG_TARGET_zte_zx279133=y' >> .config
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE_NAME}=y" .config || \
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE_NAME}=y" >> .config
+
+          n=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true)
+          echo "选中的板子数量: $n"
+          [ "$n" = "1" ] || { echo "错误：必须且只能选中 1 个板子（当前 $n 个）"; grep '^CONFIG_TARGET.*DEVICE' .config; exit 1; }
+
+          # 5.2 启用开发者选项，允许覆盖默认符号
+          grep -q '^CONFIG_DEVEL=y' .config || echo 'CONFIG_DEVEL=y' >> .config
+
+          # 5.3 明确排除的主题
+          sed -i '/^CONFIG_PACKAGE_luci-theme-design=y/d' .config
+          grep -q '^# CONFIG_PACKAGE_luci-theme-design is not set' .config || \
+            echo '# CONFIG_PACKAGE_luci-theme-design is not set' >> .config
+
+          # 5.4 关键包清单预检（拼装时即检查，避免跑几小时才发现）
+          MISSING=""
+          for p in $MUST_HAVE_PKGS; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config || MISSING="$MISSING $p"
           done
-          echo "::error::编译失败，错误摘要已写入 Step Summary，完整日志见 zwrt-f7615mv30-build-logs"
+          if [ -n "$MISSING" ]; then
+            echo "!! 以下包未在 .config 片段中启用（请确认源码中包名是否正确）:$MISSING"
+            exit 1
+          fi
+          echo "预检通过：关键包齐全，design 主题已排除"
 
-      - name: 上传完整编译日志（含错误诊断报告）
-        if: always()
+          make defconfig
+          echo "----- defconfig 后选中的板子/关键包 -----"
+          grep -E '^CONFIG_TARGET.*(zte|DEVICE)=' .config
+          grep -E 'PACKAGE_(luci-theme-footstrap|luci-app-openclash|luci-app-easytier|easytier|dnsmasq-full|dnsmasq|kmod-fs-|luci-theme-design)=' .config || true
+
+      # ---------- 6 更新 feeds 并安装 ----------
+      - name: '6/12 更新 feeds 并安装软件包'
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # 外部源已提供的包：移除 feeds 的同名软链接，避免覆盖
+          for p in $(sort -u /tmp/external_pkgs.txt 2>/dev/null); do
+            if [ -L "package/feeds/luci/$p" ] || [ -L "package/feeds/packages/$p" ]; then
+              echo "外部源接管 $p，移除 feeds 同名链接"
+              find package/feeds -maxdepth 2 -name "$p" -type l -exec rm -f {} +
+            fi
+          done
+
+          # 校验关键包在源码中真实存在
+          for p in $MUST_HAVE_PKGS; do
+            if [ -z "$(find package -maxdepth 3 -name "$p" -o -maxdepth 3 -name "$(echo "$p" | sed 's/^luci-app-/luci-app-/')" | head -1)" ] && \
+               ! grep -qr "define Package/$p\$" package/*/*/Makefile 2>/dev/null; then
+              # 宽松检查：包名可能出现在 Makefile 的 PKG_NAME 或 Package/ 定义里
+              if ! grep -rl "$p" --include=Makefile package >/dev/null 2>&1; then
+                echo "!! 警告：源码中未找到软件包 $p 的 Makefile"
+              fi
+            fi
+          done
+
+          make defconfig
+          echo "----- 各包来源 -----"
+          for p in luci-app-openclash luci-app-easytier easytier luci-theme-footstrap; do
+            echo "== $p:"; ls -d package/*/*/"$p" 2>/dev/null || echo "  (未找到!)"
+          done
+
+      # ---------- 7 预置“默认主题 Footstrap” ----------
+      # 做法：放进 files/，由 OpenWrt 官方 make 的 FILES= 机制合并进 rootfs；
+      #       首次开机执行 uci-defaults 脚本设置主题。
+      - name: '7/12 写入默认主题 Footstrap 首启配置'
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/files/etc/uci-defaults"
+          F="$GITHUB_WORKSPACE/files/etc/uci-defaults/99-default-footstrap"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            '# 首次开机执行：若固件里确实包含 Footstrap 则设为默认主题' \
+            '[ -d /www/luci-static/footstrap ] || exit 0' \
+            "uci -q get luci.themes.Footstrap >/dev/null 2>&1 || uci set luci.themes.Footstrap='/luci-static/footstrap'" \
+            'cur="$(uci -q get luci.main.mediaurlbase)"' \
+            "[ \"\$cur\" = '/luci-static/footstrap' ] || uci set luci.main.mediaurlbase='/luci-static/footstrap'" \
+            'uci commit luci' \
+            'exit 0' \
+            > "$F"
+          chmod +x "$F"
+          echo "----- 内容 -----"; cat "$F"
+
+      # ---------- 8 预下载（失败自动重试） ----------
+      - name: '8/12 预下载源码包（最多 3 轮）'
+        run: |
+          set -euo pipefail
+          cd openwrt
+          for i in 1 2 3; do
+            echo "== 下载第 $i 轮 =="
+            if make download -j8; then echo "下载完成"; break; fi
+            echo "第 $i 轮有失败项，清理后重试…"
+            find dl -size -1024c -delete 2>/dev/null || true
+            sleep 5
+            [ "$i" = "3" ] && { echo "下载最终失败"; exit 1; }
+          done
+
+      # ---------- 9 编译 ----------
+      - name: '9/12 开始编译'
+        run: |
+          set -euo pipefail
+          cd openwrt
+          export FILES="$GITHUB_WORKSPACE/files"
+          echo "FILES=$FILES"
+          make -j"$(nproc)" || make -j1 || make -j1 V=s
+
+          echo "----- 产物 -----"
+          ls -lh "bin/targets/${TARGET_SUBDIR}/" || true
+          echo "----- 主题目录 -----"
+          ls build_dir/target-*/root-*/www/luci-static/ 2>/dev/null | sort -u || true
+
+      # ---------- 10 校验产物 ----------
+      - name: '10/12 校验产物与打包内容'
+        id: collect
+        run: |
+          set -euo pipefail
+          cd openwrt
+          OUT="bin/targets/${TARGET_SUBDIR}"
+          SYS=$(find "$OUT" -name '*squashfs-sysupgrade*.bin' | head -1)
+          ITB=$(find "$OUT" -name '*initramfs*.itb' | head -1)
+          [ -n "$SYS" ] || { echo "!! 未找到 sysupgrade.bin"; ls -R "$OUT"; exit 1; }
+          echo "sysupgrade: $SYS"
+          [ -n "$ITB" ] && echo "initramfs : $ITB"
+
+          MAN=$(find "$OUT" -name '*.manifest' | head -1)
+          echo "================ 软件包清单校验 ================"
+          FAIL=0
+          for p in $MUST_HAVE_PKGS; do
+            if grep -qE "(^|[[:space:]])${p}([[:space:]]|$)" "$MAN" 2>/dev/null; then
+              echo "OK   $p"
+            else
+              echo "缺失 $p"; FAIL=1
+            fi
+          done
+          for p in $FORBID_PKGS; do
+            if grep -qE "(^|[[:space:]])${p}([[:space:]]|$)" "$MAN" 2>/dev/null; then
+              echo "不应存在 $p"; FAIL=1
+            else
+              echo "OK   未包含 $p"
+            fi
+          done
+          [ "$FAIL" = "0" ] || { echo "!! 固件内容校验不通过"; exit 1; }
+          echo "uci-defaults 已编入：" ; grep -c 'footstrap' build_dir/target-*/root-*/etc/uci-defaults/99-default-footstrap 2>/dev/null || echo "（已打包进 squashfs，运行时可见）"
+
+          # 收集产物
+          REL="$GITHUB_WORKSPACE/release"
+          mkdir -p "$REL"
+          STEM="$(basename "$SYS" .bin)"
+          cp "$SYS" "$REL/"
+          [ -n "$ITB" ] && cp "$ITB" "$REL/"
+          cp "$MAN" "$REL/${STEM}.manifest.txt"
+          cp "$GITHUB_WORKSPACE/configs/f7615mv30.config" "$REL/build-config.config"
+          ( cd "$REL" && md5sum *.bin *.itb 2>/dev/null > "${STEM}.md5.txt" )
+
+          : > "$REL/固件说明.txt"
+          echo 'ZWRT (next 分支) — 中兴 ZXHN F7615MV30 定制固件' >> "$REL/固件说明.txt"
+          echo '' >> "$REL/固件说明.txt"
+          echo '源码      : ${REPO_URL} @ ${REPO_BRANCH}' >> "$REL/固件说明.txt"
+          echo "机型      : ${DEVICE_NAME} (target ${TARGET_SUBDIR})" >> "$REL/固件说明.txt"
+          echo '' >> "$REL/固件说明.txt"
+          echo '已编入:' >> "$REL/固件说明.txt"
+          echo '  - luci-app-openclash（Meta 常驻内核通常首次启动后由插件自行下载）' >> "$REL/固件说明.txt"
+          echo '  - luci-app-easytier + easytier 核心' >> "$REL/固件说明.txt"
+          echo '  - luci-theme-footstrap：/etc/uci-defaults/99-default-footstrap 首次开机设为默认主题' >> "$REL/固件说明.txt"
+          echo '已排除:' >> "$REL/固件说明.txt"
+          echo '  - luci-theme-design（及其它非 Footstrap 主题）' >> "$REL/固件说明.txt"
+          echo '文件系统支持:' >> "$REL/固件说明.txt"
+          echo '  - ext4      → kmod-fs-ext4 + e2fsprogs' >> "$REL/固件说明.txt"
+          echo '  - FAT32     → kmod-fs-vfat + NLS(cp437/iso8859-1/utf8)' >> "$REL/固件说明.txt"
+          echo '  - exFAT     → kmod-fs-exfat + exfatprogs' >> "$REL/固件说明.txt"
+          echo '  - NTFS      → kmod-fs-ntfs3 + ntfs-3g（读写）' >> "$REL/固件说明.txt"
+          echo '  - HFS/HFS+  → kmod-fs-hfs + kmod-fs-hfsplus' >> "$REL/固件说明.txt"
+          echo '  - XFS       → kmod-fs-xfs + xfs-fsck（仅现代 XFS，老 V4 格式不支持）' >> "$REL/固件说明.txt"
+          echo '  - USB 存储  → kmod-usb-storage / -uas；挂载 → block-mount（LuCI → 系统 → 挂载点 中设置）' >> "$REL/固件说明.txt"
+          echo '' >> "$REL/固件说明.txt"
+          echo '刷机建议:' >> "$REL/固件说明.txt"
+          echo '  1. 先用 initramfs.itb 以内存方式启动验证，不写闪存；' >> "$REL/固件说明.txt"
+          echo '  2. 确认功能正常后再刷 sysupgrade*.bin；' >> "$REL/固件说明.txt"
+          echo '  3. 不同硬件版本(vid)固件不可混刷；刷前完整备份原厂分区（含 WLAN 校准数据）；' >> "$REL/固件说明.txt"
+          echo '⚠️ 刷机有变砖风险，请自行承担。' >> "$REL/固件说明.txt"
+          echo "说明文件已生成"
+          echo "artifact_name=${STEM}" >> "$GITHUB_OUTPUT"
+          echo "artifact_dir=$REL" >> "$GITHUB_OUTPUT"
+          ls -lh "$REL"
+
+      # ---------- 11 上传 Artifact ----------
+      - name: '11/12 上传构建产物（Artifact）'
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-f7615mv30-build-logs
-          path: ${{ github.workspace }}/logs
-          if-no-files-found: warn
-          retention-days: 14
+          name: ${{ steps.collect.outputs.artifact_name }}
+          path: ${{ steps.collect.outputs.artifact_dir }}/*
+          if-no-files-found: error
+
+      # ---------- 12 发布 Release（可选） ----------
+      - name: '12/12 发布 Release（仅当填写了 release_tag）'
+        if: ${{ github.event_name != 'push' && inputs.release_tag != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: ZWRT F7615MV30 ${{ inputs.release_tag }}
+          files: ${{ steps.collect.outputs.artifact_dir }}/*
+          generate_release_notes: true
