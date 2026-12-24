@@ -20,6 +20,7 @@ jobs:
           sudo update-alternatives --install /usr/bin/awk awk /usr/bin/gawk 10
           sudo update-alternatives --set awk /usr/bin/gawk
 
+      # 只为 node --check 校验官方产物，不再用 pnpm/vite 构建 dashboard
       - name: Setup Node for dashboard
         uses: actions/setup-node@v4
         with:
@@ -32,33 +33,6 @@ jobs:
 
       - name: Feeds
         run: cd zwrt && ./scripts/feeds update -a && ./scripts/feeds install -a
-
-      - name: Upgrade sing-box
-        run: |
-          cd zwrt
-          # 要换版本就同时改这两行（VER 与 HASH 必须配套）
-          VER=1.14.11
-          HASH=908c737fe93e1c30c68ab3603cb0967db2b29f87027c072ca5fc26ca607336be
-
-          MK=$(find feeds -path '*/net/sing-box/Makefile' | head -1)
-          test -n "$MK" || { echo "::error::找不到 feeds 里的 sing-box Makefile"; exit 1; }
-          echo "原版本: $(grep '^PKG_VERSION' "$MK")"
-          echo "原配置段: $(grep -o 'SING_BOX_[A-Z_]*BUILD_CLASH_API' "$MK" | head -1)"
-
-          # 用 immortalwrt/packages master 的非 tiny 包定义覆盖 pin 的 1.12.25 TINY 版
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/immortalwrt/packages/master/net/sing-box/Makefile" -o "$MK"
-          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$VER/" "$MK"
-          sed -i "s/^PKG_HASH:=.*/PKG_HASH:=$HASH/" "$MK"
-
-          echo "=== 升级后 ==="
-          grep -E '^PKG_VERSION|^PKG_HASH|^PKG_SOURCE_URL|^PKG_BUILD_DEPENDS' "$MK"
-          grep -c 'SING_BOX_TINY_BUILD' "$MK" | grep -qx 0 || { echo "::error::仍是 TINY 裁剪版"; exit 1; }
-          grep -q "PKG_VERSION:=$VER" "$MK" || { echo "::error::版本未写入"; exit 1; }
-          grep -q "PKG_HASH:=$HASH" "$MK" || { echo "::error::hash 未写入"; exit 1; }
-
-          # 让 buildroot 重新扫描包元数据（feeds install 时生成的缓存已过期）
-          rm -f tmp/.packageinfo
-          make package/symlinks
 
       - name: Theme fixup
         run: |
@@ -96,15 +70,24 @@ jobs:
           grep 'LUCI_DEPENDS' package/luci-app-easytier/Makefile
           test -f feeds/luci/modules/luci-compat/Makefile || { echo "::error::feed 缺少 luci-compat"; exit 1; }
 
-          # ---------- 2. luci-app-sing-box + dashboard ----------
+          # ---------- 2. luci-app-sing-box ----------
           rm -rf package/luci-app-sing-box
           git clone --depth 1 https://github.com/lauyv/luci-app-sing-box.git package/luci-app-sing-box
           rm -rf package/luci-app-sing-box/.git
-          npm install -g pnpm@11.20.0
-          bash package/luci-app-sing-box/dashboard/build.sh
+
+          # 用上游官方预构建 dist 替代本地 vite build（Vite 8/Rolldown 产物会压坏 axios 段）
+          D=package/luci-app-sing-box/htdocs/luci-static/sing-box/dashboard
+          mkdir -p "$D"
+          curl -fsSL --retry 3 -o /tmp/zb-dist.zip \
+            https://github.com/Zephyruso/zashboard/releases/download/v3.22.0/dist-no-fonts.zip
+          unzip -q -o /tmp/zb-dist.zip -d "$D"
+          rm -f "$D"/sw.js "$D"/registerSW.js "$D"/manifest*.webmanifest
+          test -s "$D/index.html" || { echo "::error::官方 dist 未落地"; exit 1; }
+          for f in "$D"/assets/*.js; do node --check "$f" || { echo "::error::产物 JS 语法非法: $f"; exit 1; }; done
+          echo "=== 产物自检 ==="
+          grep -oE '(src|href)="[^"]*"' "$D/index.html" | head
 
           echo "=== 包自检 ==="
-          test -s package/luci-app-sing-box/htdocs/luci-static/sing-box/dashboard/index.html || { echo "::error::dashboard 未生成"; exit 1; }
           grep 'LUCI_DEPENDS' package/luci-app-sing-box/Makefile
           ls -ld package/luci-app-easytier package/easytier package/luci-app-sing-box package/version.mk
 
@@ -125,23 +108,16 @@ jobs:
             'CONFIG_PACKAGE_kmod-tun=y' \
             'CONFIG_EASYTIER_INCLUDE_WEBCONSOLE=y' \
             'CONFIG_PACKAGE_sing-box=y' \
-            'CONFIG_SING_BOX_BUILD_CLASH_API=y' \
-            'CONFIG_SING_BOX_BUILD_ACME=y' \
-            'CONFIG_SING_BOX_BUILD_GVISOR=y' \
-            'CONFIG_SING_BOX_BUILD_QUIC=y' \
             'CONFIG_PACKAGE_luci-app-sing-box=y' \
             > .config
           make defconfig
           echo "=== 主题 / EasyTier / sing-box 配置 ==="
           grep -E 'CONFIG_PACKAGE_luci-theme|easytier|sing-box|SING_BOX|kmod-tun|luci-compat|EASYTIER' .config
-          echo "=== 生效的 sing-box 包版本 ==="
-          grep '^PKG_VERSION' $(find feeds -path '*/net/sing-box/Makefile' | head -1)
           grep -q '^CONFIG_PACKAGE_luci-theme-footstrap=y' .config || { echo "::error::footstrap 未启用"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-theme-design=y' .config && { echo "::error::design 仍被拉入"; exit 1; } || true
           grep -q '^CONFIG_PACKAGE_luci-app-easytier=y' .config || { echo "::error::luci-app-easytier 未启用"; exit 1; }
           grep -q '^CONFIG_PACKAGE_easytier=y' .config || { echo "::error::easytier 核心包未启用"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_sing-box=y' .config || { echo "::error::sing-box 未启用（检查 golang 版本/依赖）"; exit 1; }
-          grep -q '^CONFIG_SING_BOX_BUILD_CLASH_API=y' .config || { echo "::error::Clash API 未开启，zashboard 连不上内核"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_sing-box=y' .config || { echo "::error::sing-box 未启用"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-sing-box=y' .config || { echo "::error::luci-app-sing-box 未启用"; exit 1; }
 
       - name: Build
