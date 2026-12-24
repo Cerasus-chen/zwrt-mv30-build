@@ -34,6 +34,15 @@ EOF
 # uci-defaults 脚本不应带可执行位
 chmod 644 files/etc/uci-defaults/99-default-theme
 
-# ---- 3. 兜底核对（构建日志里可查） ----
+# ---- 3. 防御：确保 RUBY_ENABLE_YJIT 关闭，不触发 rust/host ----
+# 上游 packages feed 的 ruby 在 aarch64 默认开 YJIT → PKG_BUILD_DEPENDS 拉 rust/host。
+# 若 .config 忘了写 "# CONFIG_RUBY_ENABLE_YJIT is not set"，这里补一行挡住 make defconfig。
+if ! grep -q 'CONFIG_RUBY_ENABLE_YJIT' .config; then
+    echo '# CONFIG_RUBY_ENABLE_YJIT is not set' >>.config
+    echo '[FIX] 已补写 CONFIG_RUBY_ENABLE_YJIT 关闭'
+fi
+
+# ---- 4. 兜底核对（构建日志里可查） ----
 grep -n 'luci-theme-design' target/linux/zte/image/pon-onus.mk || echo '[OK] design 已从机型默认包移除'
+grep -n 'RUBY_ENABLE_YJIT' .config || true
 cat files/etc/uci-defaults/99-default-theme
