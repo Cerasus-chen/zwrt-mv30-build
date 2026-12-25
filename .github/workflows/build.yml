@@ -3,6 +3,7 @@
 # 骨架来自 P3TERX/Actions-OpenWrt，改动点：
 #   REPO_URL / REPO_BRANCH 指向 ZWRT next；apt 依赖按 ZWRT 编译指南补齐；
 #   CONFIG_FILE 指向本仓库的 F7615MV30.config；去掉 diy-part1.sh（feeds 已直接提供）。
+# 本版改动：OpenClash → HomeProxy，核对正则与符号存在性检查同步更新。
 # 放置路径：.github/workflows/openwrt-builder.yml
 #
 
@@ -84,8 +85,17 @@ jobs:
         cd openwrt
         make defconfig
         echo "===== 关键配置项核对 ====="
-        grep -E '^CONFIG_(TARGET_zte|TARGET_.*DEVICE|PACKAGE_(luci-app-openclash|luci-app-easytier|luci-theme-footstrap|luci-theme-design|luci-compat|kmod-tun|kmod-fs-|e2fsprogs|dosfstools|exfat-|xfs-|ntfs-3g|block-mount|iperf3|libiperf3))' .config || true
+        grep -E '^CONFIG_(TARGET_zte|TARGET_.*DEVICE|PACKAGE_(luci-app-homeproxy|luci-app-easytier|luci-theme-footstrap|luci-theme-design|sing-box|kmod-nft-tproxy|ucode-mod-digest|luci-compat|kmod-tun|kmod-fs-|e2fsprogs|dosfstools|exfat-|xfs-|ntfs-3g|block-mount|iperf3|libiperf3))' .config || true
         grep -E 'luci-theme-design|RUBY_ENABLE_YJIT|RUST_TOOLCHAIN|PACKAGE_rust' .config || true
+        # HomeProxy 在上游 luci feed 内；若 defconfig 后符号没出现，立刻失败，避免白编几小时
+        grep -q '^CONFIG_PACKAGE_luci-app-homeproxy=y' .config || {
+          echo "::error::luci-app-homeproxy 未被 defconfig 选中，请检查 fxfall/luci feed 与 feeds install 日志"
+          exit 1
+        }
+        grep -q '^CONFIG_PACKAGE_sing-box=y' .config || {
+          echo "::error::sing-box 未被 defconfig 选中，请检查 packages feed"
+          exit 1
+        }
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
