@@ -3,7 +3,9 @@
 # ZWRT F7615MV30 云编译 - DIY part 2（feeds install 之后、make defconfig 之前执行，cwd = openwrt/）
 # 用途：
 #   1) 从 PON 机型默认包列表里彻底摘掉 design 主题；
-#   2) 注入 uci-defaults 脚本，把 Footstrap 设为开箱默认主题。
+#   2) 注入 uci-defaults 脚本，把 Footstrap 设为开箱默认主题；
+#   3) 防御性补写 RUBY_ENABLE_YJIT 关闭（本版 HomeProxy 已无 ruby 依赖，仅作保险）。
+# 本版相对上一版功能不变，只同步注释；不需要 diy-part1.sh。
 #
 
 # ---- 1. 取消编入 design 主题（双保险） ----
@@ -35,12 +37,13 @@ EOF
 chmod 644 files/etc/uci-defaults/99-default-theme
 
 # ---- 3. 防御：确保 RUBY_ENABLE_YJIT 关闭，不触发 rust/host ----
-# 上游 packages feed 的 ruby 在 aarch64 默认开 YJIT → PKG_BUILD_DEPENDS 拉 rust/host。
-# 若 .config 忘了写 "# CONFIG_RUBY_ENABLE_YJIT is not set"，这里补一行挡住 make defconfig。
-if ! grep -q 'CONFIG_RUBY_ENABLE_YJIT' .config; then
+# 上一版 OpenClash 依赖 ruby 时是必需项；本版换成 HomeProxy 后已无 ruby 依赖。
+# 保留这层防御：万一 pinned packages feed 的 ruby 被其他包拉进来，
+# aarch64 默认开 YJIT 会通过 PKG_BUILD_DEPENDS 拉 rust/host 从源码编译整套 rustc。
+grep -q 'CONFIG_RUBY_ENABLE_YJIT' .config || {
     echo '# CONFIG_RUBY_ENABLE_YJIT is not set' >>.config
     echo '[FIX] 已补写 CONFIG_RUBY_ENABLE_YJIT 关闭'
-fi
+}
 
 # ---- 4. 兜底核对（构建日志里可查） ----
 grep -n 'luci-theme-design' target/linux/zte/image/pon-onus.mk || echo '[OK] design 已从机型默认包移除'
