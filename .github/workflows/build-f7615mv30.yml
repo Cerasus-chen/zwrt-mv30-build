@@ -300,17 +300,32 @@ jobs:
             make defconfig
           fi
           # 只做校验,绝不再手改 .config
-          echo "===== 代理相关包状态(应全部为 m)====="
+          echo "===== 代理相关包状态 ====="
           grep -E '^CONFIG_PACKAGE_(luci-app-(openclash|passwall|homeproxy|ssr-plus)|xray-core|sing-box|ruby|luci-compat)=' .config || true
+          # Kconfig 的 select 会把被依赖符号提升为来源符号的值:
+          # 固件里 =y 的包(EasyTier 的 +kmod-tun/+luci-compat、firewall4 体系、
+          # ssr-plus 的 select 等)会把这些"共享通用依赖"一并拉成 =y。
+          # 这是 Kconfig 的必然结果,无法在保持 .config 同步的前提下压回 =m,
+          # 也不影响诉求:四大插件本体与全部引擎仍为 =m,且 =y 的包照样产出 apk 供打包。
+          # 因此只对"引擎/插件类"仍为 =y 的情况报错,共享依赖列入白名单。
+          ALLOW_Y="$KEEP_Y \
+            kmod-nf-reject kmod-nf-reject6 kmod-nft-nat kmod-nft-socket \
+            kmod-nft-tproxy kmod-tun lua luci-compat luci-lib-jsonc \
+            luci-lua-runtime resolveip ucode-mod-digest"
           BAD=0
           while read -r p; do
             [ -z "$p" ] && continue
-            case " $KEEP_Y " in *" $p "*) continue ;; esac
+            case " $ALLOW_Y " in *" $p "*) continue ;; esac
             if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
-              echo "::error::${p} 仍为 =y,会被装进固件"; BAD=1
+              echo "::error::${p} 被 Kconfig 提升为 =y(引擎/插件类不应进固件)"; BAD=1
             fi
           done < ../proxy-packages.txt
           [ "$BAD" -eq 0 ] || exit 1
+          echo "===== 被 Kconfig 提升为 =y 的共享通用依赖(同时在固件与依赖包里,属正常)====="
+          while read -r p; do
+            [ -z "$p" ] && continue
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config && echo "  ${p}"
+          done < ../proxy-packages.txt || true
 
       - name: Set default LuCI theme to footstrap
         run: |
@@ -395,6 +410,9 @@ jobs:
                                       /tmp/proxy-deps/sing-box-*.apk
           注意:内核模块(kmod-*.apk)与本次编译的内核 vermagic 强绑定,
           只能装在与本固件同一提交编译出来的系统上。
+          其中 lua / luci-compat / luci-lib-jsonc / luci-lua-runtime /
+          resolveip / ucode-mod-digest 及 6 个 kmod 属于共享通用依赖,
+          固件里已自带,无需重复安装,留在本包中仅为离线备齐。
           本包不含 5 个 Rust 引擎(dns2socks-rust / shadow-tls /
           shadowsocks-rust-sslocal,ssserver / tuic-client):它们需要从源码
           自举 rustc,CI runner 上无法可靠编译,请另从官方源获取。
