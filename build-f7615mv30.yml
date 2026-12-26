@@ -1,0 +1,360 @@
+name: Build ZWRT F7615MV30
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "外部配置文件路径(文件不存在时自动使用内置配置)"
+        required: true
+        default: "configs/my.config"
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速(首次建缓存,后续编译大幅提速)"
+        type: boolean
+        default: true
+  # 如需每周自动同步上游最新代码(北京时间周一 04:00),取消下面两行注释:
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # 全量 kmod 编译较慢,GitHub-hosted runner 单 job 上限 6 小时
+    timeout-minutes: 360
+    env:
+      # 按编译器内容哈希校验,避免每次重建 toolchain 导致 ccache 失效
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      # 控制缓存体积,避免撞上 GitHub 每仓库 10 GB 免费缓存上限
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-f7615mv30-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 git clone 之后恢复缓存,否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-f7615mv30-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-f7615mv30-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-f7615mv30-ccache-
+
+      - name: Add custom feeds / plugins
+        working-directory: zwrt
+        run: |
+          # EasyTier 官方 feed(main 分支),提供 luci-app-easytier / easytier / easytier-noweb
+          echo 'src-git easytier https://github.com/EasyTier/luci-app-easytier.git;main' >> feeds.conf.default
+          # SSR-Plus 及其引擎依赖不在官方 feed,需加入 helloworld
+          echo 'src-git helloworld https://github.com/fw876/helloworld.git;master' >> feeds.conf.default
+          # 其它 feed 形式:echo "src-git <名称> https://github.com/<作者>/<仓库>.git;<分支>" >> feeds.conf.default
+          # 单包形式:git clone --depth=1 https://github.com/<作者>/<仓库>.git package/custom/<包名>
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+        run: |
+          if [ -f "$CONFIG_FILE" ]; then
+            cp "$CONFIG_FILE" zwrt/.config
+          else
+            cat > zwrt/.config <<'EOF'
+          # ===== 目标平台与机型:ZTE ZXHN F7615MV30 (vid=83) =====
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y
+
+          # ===== ccache 加速(CONFIG_CCACHE 依赖 CONFIG_DEVEL,两行必须同时写)=====
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+
+          # ===== 主题:Footstrap 设为默认,不要自带 design =====
+          # luci-theme-footstrap 在官方 luci feed(fxfall/luci)的 themes/ 下,DEPENDS 仅 +luci-base
+          CONFIG_PACKAGE_luci-theme-footstrap=y
+          # CONFIG_PACKAGE_luci-theme-design is not set
+
+          # ===== 编译全部内核模块(打包进 Release)=====
+          CONFIG_ALL_KMODS=y
+
+          # ===== ZTE 专用 IPTV(二层桥接 / 组播代理 / MSD 转单播)=====
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+
+          # ===== ZMesh 跨平台 Mesh 主控中心(package/fxfall/zmesh)=====
+          # 依赖 zmeshd / zmeshd-ir / zmesh-ctl,由 make defconfig 自动补齐
+          CONFIG_PACKAGE_luci-app-zmesh=y
+          # 默认 CONFIG_ZMESH_BUILD_FULL=y 静态编入 7 个协议模块;如需精细裁剪可关掉改用 zmesh-mod-* 子包
+          # CONFIG_ZMESH_BUILD_FULL=y
+
+          # ===== EasyTier(第三方 feed:luci-app-easytier / easytier)=====
+          # LUCI_DEPENDS: +kmod-tun +luci-compat;easytier 包在编译期拉取官方预编译二进制
+          CONFIG_PACKAGE_luci-app-easytier=y
+          CONFIG_PACKAGE_easytier=y
+
+          # ===== 四大代理插件:只产出安装包,绝不编进固件(m = build as package)=====
+          # =y 会装进系统;=m 只编译成 apk,稍后单独打成 zwrt-proxy-deps.tar.zst
+          CONFIG_PACKAGE_luci-app-openclash=m
+          CONFIG_PACKAGE_luci-app-passwall=m
+          CONFIG_PACKAGE_luci-app-homeproxy=m
+          CONFIG_PACKAGE_luci-app-ssr-plus=m
+
+          # ===== 其他可选插件(按需取消注释)=====
+          # CONFIG_PACKAGE_luci-app-zte-sqm=y   # NPU 硬件 SQM(机型默认已带,无需勾选)
+          # 明确不打包:mcfast(组播 eBPF 快转)、luci-app-fwupdate(Releases 在线升级)、luci-theme-design
+          # bootstrap 由机型默认包保留,作为 footstrap 卸载时的回退主题
+          EOF
+          fi
+          # ===== 四大代理插件及其依赖清单(用于降级为 =m 与收集 apk)=====
+          cat > proxy-packages.txt <<'PKGEOF'
+          bash
+          brook
+          ca-bundle
+          chinadns-ng
+          coreutils
+          coreutils-base64
+          coreutils-nohup
+          coreutils-timeout
+          curl
+          dns2socks
+          dns2socks-rust
+          dns2tcp
+          dnsmasq-full
+          dnsproxy
+          firewall4
+          geoview
+          haproxy
+          hysteria
+          ip-full
+          ipset
+          ipt2socks
+          iptables
+          iptables-mod-conntrack-extra
+          iptables-mod-iprange
+          iptables-mod-socket
+          iptables-mod-tproxy
+          iptables-zz-legacy
+          jq
+          kcptun-client
+          kmod-inet-diag
+          kmod-ipt-nat
+          kmod-nf-reject
+          kmod-nf-reject6
+          kmod-nft-nat
+          kmod-nft-socket
+          kmod-nft-tproxy
+          kmod-tun
+          libuci-lua
+          lua
+          lua-neturl
+          luci-app-homeproxy
+          luci-app-openclash
+          luci-app-passwall
+          luci-app-ssr-plus
+          luci-compat
+          luci-lib-jsonc
+          luci-lua-runtime
+          lyaml
+          microsocks
+          mosdns
+          naiveproxy
+          nftables
+          nping
+          redsocks2
+          resolveip
+          ruby
+          ruby-pstore
+          ruby-psych
+          ruby-yaml
+          shadow-tls
+          shadowsocks-libev-ss-local
+          shadowsocks-libev-ss-redir
+          shadowsocks-libev-ss-server
+          shadowsocks-rust-sslocal
+          shadowsocks-rust-ssserver
+          shadowsocksr-libev-ssr-check
+          shadowsocksr-libev-ssr-local
+          shadowsocksr-libev-ssr-redir
+          shadowsocksr-libev-ssr-server
+          simple-obfs-client
+          sing-box
+          smartdns
+          tcping
+          trojan
+          tuic-client
+          ucode-mod-digest
+          unzip
+          v2ray-core
+          v2ray-geoip
+          v2ray-geosite
+          v2ray-plugin
+          xray-core
+          xray-plugin
+          PKGEOF
+          # 基础系统包本来就在固件里,不能降级为 m(否则会破坏固件)
+          KEEP_Y='dnsmasq-full firewall4 nftables curl ca-bundle ip-full bash'
+          # 无论配置来源(含 configs/my.config),四大插件只能是 =m,绝不 =y
+          for app in luci-app-openclash luci-app-passwall luci-app-homeproxy luci-app-ssr-plus; do
+            sed -i -E "/^CONFIG_PACKAGE_${app}=y$/d" zwrt/.config
+            grep -q "^CONFIG_PACKAGE_${app}=m" zwrt/.config || echo "CONFIG_PACKAGE_${app}=m" >> zwrt/.config
+          done
+          # 无论配置来源(含 configs/my.config),都确保以下包开启
+          for pkg in luci-theme-footstrap luci-app-zte-iptv zte-iptv-omcproxy \
+                     zte-iptv-msd luci-app-zmesh luci-app-easytier easytier; do
+            grep -q "^CONFIG_PACKAGE_${pkg}=y" zwrt/.config || echo "CONFIG_PACKAGE_${pkg}=y" >> zwrt/.config
+          done
+          # 强制排除 design / mcfast / fwupdate,即使外部 config 里勾了也不打包
+          sed -i -E '/^CONFIG_PACKAGE_(luci-theme-design|mcfast|luci-app-fwupdate)=y$/d' zwrt/.config
+          grep -q '^# CONFIG_PACKAGE_luci-theme-design is not set' zwrt/.config || \
+            echo '# CONFIG_PACKAGE_luci-theme-design is not set' >> zwrt/.config
+          # 始终编译全部 kmod
+          grep -q '^CONFIG_ALL_KMODS=y' zwrt/.config || echo 'CONFIG_ALL_KMODS=y' >> zwrt/.config
+          cd zwrt
+          make defconfig
+          # defconfig 会把 +dep 依赖随插件 select 成 m;但 INCLUDE_* 条件引擎可能被 select 成 y,
+          # 这里统一把清单内所有 =y 降级为 =m,保证没有任何代理包被装进固件
+          while read -r p; do
+            [ -z "$p" ] && continue
+            case " $KEEP_Y " in *" $p "*) continue ;; esac
+            sed -i -E "s/^CONFIG_PACKAGE_${p}=y$/CONFIG_PACKAGE_${p}=m/" .config
+          done < ../proxy-packages.txt
+          echo "===== 代理相关包状态(应全部为 m 或 not set)====="
+          grep -E '^CONFIG_PACKAGE_(luci-app-(openclash|passwall|homeproxy|ssr-plus)|xray-core|sing-box|ruby|luci-compat)=' .config || true
+
+      - name: Set default LuCI theme to footstrap
+        run: |
+          mkdir -p zwrt/files/etc/uci-defaults
+          cat > zwrt/files/etc/uci-defaults/99-set-default-theme-footstrap <<'EOF'
+          #!/bin/sh
+          # 主题包自带的 30_luci-theme-footstrap 只注册 themes.Footstrap,不会覆盖
+          # luci-base 已提供的 main.mediaurlbase,所以这里在 99 阶段强制设为默认
+          uci -q set luci.themes.Footstrap=/luci-static/footstrap
+          uci -q set luci.main.mediaurlbase=/luci-static/footstrap
+          uci -q commit luci
+          exit 0
+          EOF
+          chmod +x zwrt/files/etc/uci-defaults/99-set-default-theme-footstrap
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          make -j$(nproc) || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+
+      - name: Collect artifacts
+        run: |
+          # 校验:四大插件绝不能出现在固件配置里(只能 =m)
+          if grep -qE '^CONFIG_PACKAGE_luci-app-(openclash|passwall|homeproxy|ssr-plus)=y' zwrt/.config; then
+            echo "::error::代理插件被编入固件,请检查 Load config 的降级逻辑"; exit 1
+          fi
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+          # 打包所有 kmod(bin/ 下全部 kmod-*.apk,含 target/packages 与 packages 仓)
+          mkdir -p release/kmods
+          find zwrt/bin -type f -name 'kmod-*.apk' -exec cp -f {} release/kmods/ \;
+          COUNT=$(find release/kmods -type f | wc -l)
+          echo "kmod packages: ${COUNT}"
+          if [ "${COUNT}" -gt 0 ]; then
+            tar -C release -cf - kmods | zstd -T0 -9 -o release/zwrt-all-kmods.tar.zst
+          fi
+          rm -rf release/kmods
+          # ===== 四大代理插件及其依赖:单独打包,不装进固件 =====
+          mkdir -p release/proxy-deps
+          while read -r p; do
+            [ -z "$p" ] && continue
+            find zwrt/bin -type f \( -name "${p}-*.apk" -o -name "${p}_*.apk" \) \
+              -exec cp -f {} release/proxy-deps/ \;
+          done < proxy-packages.txt
+          PCOUNT=$(find release/proxy-deps -type f -name '*.apk' | wc -l)
+          echo "proxy dependency packages: ${PCOUNT}"
+          find release/proxy-deps -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort > release/proxy-deps/MANIFEST.txt
+          cat > release/proxy-deps/INSTALL.txt <<'EOF'
+          把本目录整个上传到设备(如 /tmp/proxy-deps)后执行:
+            apk add --allow-untrusted /tmp/proxy-deps/*.apk
+          或按需只装某个插件及其依赖,例如:
+            apk add --allow-untrusted /tmp/proxy-deps/luci-app-homeproxy-*.apk \
+                                      /tmp/proxy-deps/sing-box-*.apk
+          注意:内核模块(kmod-*.apk)与本次编译的内核 vermagic 强绑定,
+          只能装在与本固件同一提交编译出来的系统上。
+          EOF
+          if [ "${PCOUNT}" -gt 0 ]; then
+            tar -C release -cf - proxy-deps | zstd -T0 -9 -o release/zwrt-proxy-deps.tar.zst
+          fi
+          rm -rf release/proxy-deps
+          ls -lh release/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-f7615mv30-${{ steps.zwrt.outputs.sha }}
+          path: release/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT F7615MV30 ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Device: `zte_f7615mv30` (ZTE ZXHN F7615MV30 / ZX279133)
+            - Theme: `footstrap` (default), `design` excluded
+            - All kmods: `zwrt-all-kmods.tar.zst` (CONFIG_ALL_KMODS=y)
+            - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件
+            - Config: `${{ inputs.config_file || 'configs/my.config' }}`
+          files: release/*
