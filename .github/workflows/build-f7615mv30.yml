@@ -288,6 +288,19 @@ jobs:
             done
             echo "::warning::已开启 Rust 引擎,将自举 rustc 1.96.0,需要大量磁盘与时间"
           fi
+          # ===== 排除与 7.3.10 内核不兼容的 out-of-tree 内核模块 =====
+          # CONFIG_ALL_KMODS=y 会把 packages feed 里所有 kmod 拉成 m/y,其中这两个
+          # 第三方驱动只适配到 6.6,在 7.3 上必然编译失败(日志实证):
+          #   libpfring / kmod-pf-ring            -> dev_get_flags 已被移除
+          #   fibocom-qmi-wwan                   -> hrtimer_init 已被移除(补丁仅到 6.6)
+          # quectel-cm 的 DEPENDS 会 select 回 fibocom 的 kmod,一并关掉。
+          # 显式 "is not set" 是用户设定值 n,可覆盖 ALL_KMODS 的 default m。
+          # 后续若发现新的不兼容包,把包名追加进 BROKEN_KMODS 即可。
+          BROKEN_KMODS='kmod-pf-ring libpfring kmod-usb-net-qmi-wwan-fibocom quectel-cm'
+          for p in $BROKEN_KMODS; do
+            sed -i -E "/^CONFIG_PACKAGE_${p}=(y|m)$/d" zwrt/.config
+            echo "# CONFIG_PACKAGE_${p} is not set" >> zwrt/.config
+          done
           cd zwrt
           make defconfig
           # 配置一致性自检:用与 toplevel.mk 相同的 conf + kconfig.pl 比对,
@@ -440,7 +453,7 @@ jobs:
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
             - Device: `zte_f7615mv30` (ZTE ZXHN F7615MV30 / ZX279133)
             - Theme: `footstrap` (default), `design` excluded
-            - All kmods: `zwrt-all-kmods.tar.zst` (CONFIG_ALL_KMODS=y)
+            - All kmods: `zwrt-all-kmods.tar.zst` (CONFIG_ALL_KMODS=y,排除 2 个不兼容 7.3 内核的第三方驱动)
             - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;不含 5 个 Rust 引擎(需自举 rustc)
             - Rust host: `RUBY_ENABLE_YJIT` 关闭,rust/host 不再被拉起
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
