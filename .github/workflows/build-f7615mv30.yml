@@ -11,6 +11,10 @@ on:
         description: "启用 ccache + dl 缓存加速(首次建缓存,后续编译大幅提速)"
         type: boolean
         default: true
+      build_rust_engines:
+        description: "编译 5 个 Rust 引擎(需从源码自举 rustc,极易因资源不足失败,默认关)"
+        type: boolean
+        default: false
   # 如需每周自动同步上游最新代码(北京时间周一 04:00),取消下面两行注释:
   # schedule:
   #   - cron: "0 20 * * 0"
@@ -36,8 +40,11 @@ jobs:
 
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/powershell
           sudo apt-get clean
+          sudo swapoff -a || true
           df -h
 
       - name: Install build dependencies
@@ -95,6 +102,7 @@ jobs:
       - name: Load config
         env:
           CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          BUILD_RUST_ENGINES: ${{ inputs.build_rust_engines || false }}
         run: |
           if [ -f "$CONFIG_FILE" ]; then
             cp "$CONFIG_FILE" zwrt/.config
@@ -158,7 +166,6 @@ jobs:
           coreutils-timeout
           curl
           dns2socks
-          dns2socks-rust
           dns2tcp
           dnsmasq-full
           dnsproxy
@@ -207,12 +214,9 @@ jobs:
           ruby-pstore
           ruby-psych
           ruby-yaml
-          shadow-tls
           shadowsocks-libev-ss-local
           shadowsocks-libev-ss-redir
           shadowsocks-libev-ss-server
-          shadowsocks-rust-sslocal
-          shadowsocks-rust-ssserver
           shadowsocksr-libev-ssr-check
           shadowsocksr-libev-ssr-local
           shadowsocksr-libev-ssr-redir
@@ -222,7 +226,6 @@ jobs:
           smartdns
           tcping
           trojan
-          tuic-client
           ucode-mod-digest
           unzip
           v2ray-core
@@ -232,12 +235,39 @@ jobs:
           xray-core
           xray-plugin
           PKGEOF
-          # 基础系统包本来就在固件里,不能降级为 m(否则会破坏固件)
+          # ===== 关键:所有降级必须在 make defconfig 之前完成 =====
+          # defconfig 之后再改 .config 会让 Kconfig 结果与配置不一致,
+          # 后续每个 make 都会报 "your configuration is out of sync"
           KEEP_Y='dnsmasq-full firewall4 nftables curl ca-bundle ip-full bash'
-          # 无论配置来源(含 configs/my.config),四大插件只能是 =m,绝不 =y
-          for app in luci-app-openclash luci-app-passwall luci-app-homeproxy luci-app-ssr-plus; do
-            sed -i -E "/^CONFIG_PACKAGE_${app}=y$/d" zwrt/.config
-            grep -q "^CONFIG_PACKAGE_${app}=m" zwrt/.config || echo "CONFIG_PACKAGE_${app}=m" >> zwrt/.config
+          # 关闭 Ruby 的 YJIT:它在 aarch64 默认 y,会让 ruby 包的
+          # PKG_BUILD_DEPENDS 拉起 rust/host(从源码自举 rustc 1.96,runner 上必炸)
+          if [ "${BUILD_RUST_ENGINES}" != "true" ]; then
+            echo '# CONFIG_RUBY_ENABLE_YJIT is not set' >> zwrt/.config
+          fi
+          # 清单内所有包统一写成 =m(只产出 apk,不装进固件),基础系统包除外
+          while read -r p; do
+            [ -z "$p" ] && continue
+            case " $KEEP_Y " in *" $p "*) continue ;; esac
+            sed -i -E "/^CONFIG_PACKAGE_${p}=(y|m)$/d" zwrt/.config
+            echo "CONFIG_PACKAGE_${p}=m" >> zwrt/.config
+          done < proxy-packages.txt
+          # PassWall / SSR-Plus 的 INCLUDE_* 是 bool,默认 y 会把引擎 select 成 y 装进固件,
+          # 必须显式全部关掉;引擎包本身已由上面的清单写成 =m,照样会编译成 apk
+          PW_INC='Haproxy Hysteria NaiveProxy Shadow_TLS Shadowsocks_Rust_Client Shadowsocks_Rust_Server Simple_Obfs SingBox SmartDNS V2ray_Geodata V2ray_Geoview V2ray_Plugin Xray Xray_Plugin'
+          SS_INC='ChinaDNS_NG DNS2SOCKS DNS2SOCKS_RUST DNSPROXY Hysteria IPT2Socks Kcptun MosDNS NaiveProxy Redsocks2 Shadow_TLS ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server Shadowsocks_Simple_Obfs Shadowsocks_V2ray_Plugin Trojan Tuic_Client'
+          for i in $PW_INC; do
+            echo "# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_${i} is not set" >> zwrt/.config
+          done
+          for i in $SS_INC; do
+            echo "# CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_${i} is not set" >> zwrt/.config
+          done
+          # choice 必须选一项:全部改选 None,避免任何引擎被 select
+          for c in \
+            CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_NONE_Client \
+            CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_NONE_Server \
+            CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NONE_V2RAY \
+            CONFIG_PACKAGE_luci-app-ssr-plus_Nftables_Transparent_Proxy; do
+            echo "${c}=y" >> zwrt/.config
           done
           # 无论配置来源(含 configs/my.config),都确保以下包开启
           for pkg in luci-theme-footstrap luci-app-zte-iptv zte-iptv-omcproxy \
@@ -250,17 +280,37 @@ jobs:
             echo '# CONFIG_PACKAGE_luci-theme-design is not set' >> zwrt/.config
           # 始终编译全部 kmod
           grep -q '^CONFIG_ALL_KMODS=y' zwrt/.config || echo 'CONFIG_ALL_KMODS=y' >> zwrt/.config
+          # 可选:Rust 引擎(会拉起 rust/host 自举 rustc,风险自负)
+          if [ "${BUILD_RUST_ENGINES}" = "true" ]; then
+            for p in dns2socks-rust shadow-tls shadowsocks-rust-sslocal \
+                     shadowsocks-rust-ssserver tuic-client; do
+              echo "CONFIG_PACKAGE_${p}=m" >> zwrt/.config
+            done
+            echo "::warning::已开启 Rust 引擎,将自举 rustc 1.96.0,需要大量磁盘与时间"
+          fi
           cd zwrt
           make defconfig
-          # defconfig 会把 +dep 依赖随插件 select 成 m;但 INCLUDE_* 条件引擎可能被 select 成 y,
-          # 这里统一把清单内所有 =y 降级为 =m,保证没有任何代理包被装进固件
+          # 配置一致性自检:用与 toplevel.mk 相同的 conf + kconfig.pl 比对,
+          # 若仍有差异就再 defconfig 一次,确保不会出现 out of sync
+          mkdir -p tmp
+          cp .config tmp/.config
+          ./scripts/config/conf --defconfig=tmp/.config -w tmp/.config Config.in >/dev/null 2>&1 || true
+          if ./scripts/kconfig.pl '>' .config tmp/.config | grep -q CONFIG; then
+            echo "::warning::首次 defconfig 后配置仍不同步,再次同步"
+            make defconfig
+          fi
+          # 只做校验,绝不再手改 .config
+          echo "===== 代理相关包状态(应全部为 m)====="
+          grep -E '^CONFIG_PACKAGE_(luci-app-(openclash|passwall|homeproxy|ssr-plus)|xray-core|sing-box|ruby|luci-compat)=' .config || true
+          BAD=0
           while read -r p; do
             [ -z "$p" ] && continue
             case " $KEEP_Y " in *" $p "*) continue ;; esac
-            sed -i -E "s/^CONFIG_PACKAGE_${p}=y$/CONFIG_PACKAGE_${p}=m/" .config
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "::error::${p} 仍为 =y,会被装进固件"; BAD=1
+            fi
           done < ../proxy-packages.txt
-          echo "===== 代理相关包状态(应全部为 m 或 not set)====="
-          grep -E '^CONFIG_PACKAGE_(luci-app-(openclash|passwall|homeproxy|ssr-plus)|xray-core|sing-box|ruby|luci-compat)=' .config || true
+          [ "$BAD" -eq 0 ] || exit 1
 
       - name: Set default LuCI theme to footstrap
         run: |
@@ -290,11 +340,25 @@ jobs:
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             CCACHE_DIR="$PWD/.ccache" ccache -z || true
           fi
-          make -j$(nproc) || make -j1 V=s
+          set -o pipefail
+          make -j$(nproc) V=s 2>&1 | tee build.log || \
+            make -j1 V=s 2>&1 | tee -a build.log
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             echo "===== ccache 命中率统计 ====="
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
           fi
+
+      - name: Diagnose build failure
+        if: failure()
+        run: |
+          echo "===== 磁盘 / 内存 ====="
+          df -h || true
+          free -h || true
+          echo "===== 构建日志末尾 ====="
+          tail -n 120 zwrt/build.log 2>/dev/null || true
+          echo "===== 关键错误行 ====="
+          grep -inE 'error:|no space left|cannot|failed|No such file|Permission denied' \
+            zwrt/build.log 2>/dev/null | tail -n 60 || true
 
       - name: Collect artifacts
         run: |
@@ -331,6 +395,10 @@ jobs:
                                       /tmp/proxy-deps/sing-box-*.apk
           注意:内核模块(kmod-*.apk)与本次编译的内核 vermagic 强绑定,
           只能装在与本固件同一提交编译出来的系统上。
+          本包不含 5 个 Rust 引擎(dns2socks-rust / shadow-tls /
+          shadowsocks-rust-sslocal,ssserver / tuic-client):它们需要从源码
+          自举 rustc,CI runner 上无法可靠编译,请另从官方源获取。
+          可用 workflow 输入 build_rust_engines 尝试编译(不建议)。
           EOF
           if [ "${PCOUNT}" -gt 0 ]; then
             tar -C release -cf - proxy-deps | zstd -T0 -9 -o release/zwrt-proxy-deps.tar.zst
@@ -355,6 +423,7 @@ jobs:
             - Device: `zte_f7615mv30` (ZTE ZXHN F7615MV30 / ZX279133)
             - Theme: `footstrap` (default), `design` excluded
             - All kmods: `zwrt-all-kmods.tar.zst` (CONFIG_ALL_KMODS=y)
-            - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件
+            - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;不含 5 个 Rust 引擎(需自举 rustc)
+            - Rust host: `RUBY_ENABLE_YJIT` 关闭,rust/host 不再被拉起
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
           files: release/*
