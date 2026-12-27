@@ -25,7 +25,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # 全量 kmod 编译较慢,GitHub-hosted runner 单 job 上限 6 小时
+    # 含 78 个代理依赖包编译,GitHub-hosted runner 单 job 上限 6 小时
     timeout-minutes: 360
     env:
       # 按编译器内容哈希校验,避免每次重建 toolchain 导致 ccache 失效
@@ -122,8 +122,9 @@ jobs:
           CONFIG_PACKAGE_luci-theme-footstrap=y
           # CONFIG_PACKAGE_luci-theme-design is not set
 
-          # ===== 编译全部内核模块(打包进 Release)=====
-          CONFIG_ALL_KMODS=y
+          # ===== 不编译全部内核模块 =====
+          # 全量 kmod 会拉进大量与 7.3.10 内核不同步的 out-of-tree 驱动,
+          # 连固件必需的 mac80211 都会被拖垮;只编译机型默认 + 依赖所需的 kmod
 
           # ===== ZTE 专用 IPTV(二层桥接 / 组播代理 / MSD 转单播)=====
           CONFIG_PACKAGE_luci-app-zte-iptv=y
@@ -278,8 +279,10 @@ jobs:
           sed -i -E '/^CONFIG_PACKAGE_(luci-theme-design|mcfast|luci-app-fwupdate)=y$/d' zwrt/.config
           grep -q '^# CONFIG_PACKAGE_luci-theme-design is not set' zwrt/.config || \
             echo '# CONFIG_PACKAGE_luci-theme-design is not set' >> zwrt/.config
-          # 始终编译全部 kmod
-          grep -q '^CONFIG_ALL_KMODS=y' zwrt/.config || echo 'CONFIG_ALL_KMODS=y' >> zwrt/.config
+          # 强制不编译全部 kmod,即使外部 config 里勾了也剔除
+          sed -i -E '/^CONFIG_ALL_KMODS=y$/d' zwrt/.config
+          grep -q '^# CONFIG_ALL_KMODS is not set' zwrt/.config || \
+            echo '# CONFIG_ALL_KMODS is not set' >> zwrt/.config
           # 可选:Rust 引擎(会拉起 rust/host 自举 rustc,风险自负)
           if [ "${BUILD_RUST_ENGINES}" = "true" ]; then
             for p in dns2socks-rust shadow-tls shadowsocks-rust-sslocal \
@@ -288,22 +291,6 @@ jobs:
             done
             echo "::warning::已开启 Rust 引擎,将自举 rustc 1.96.0,需要大量磁盘与时间"
           fi
-          # ===== 排除与 7.3.10 内核不兼容的 out-of-tree 内核模块 =====
-          # CONFIG_ALL_KMODS=y 会把 packages feed 里所有 kmod 拉成 m/y,
-          # 其中这批第三方驱动/内核模块在 7.3 上必然编译失败(日志实证):
-          #   kmod-pf-ring / libpfring          -> dev_get_flags 已被移除
-          #   kmod-usb-net-qmi-wwan-fibocom    -> hrtimer_init 已被移除(补丁仅到 6.6)
-          #   kmod-netatop                     -> strncpy 隐式声明(GCC14 -Werror)
-          #   kmod-jool-netfilter              -> snmp_fold_field 符号未定义
-          # 用户态同源码包及 quectel-cm 的 DEPENDS 会把 kmod select 回来,一并关掉。
-          # 显式 "is not set" 是用户设定值 n,可覆盖 ALL_KMODS 的 default m。
-          # 单纯靠黑名单是打地鼠,真正的兜底是 Build firmware 里的 IGNORE_ERRORS=m。
-          BROKEN_KMODS='kmod-pf-ring libpfring kmod-usb-net-qmi-wwan-fibocom quectel-cm \
-                        kmod-netatop netatop kmod-jool-netfilter jool-tools-netfilter'
-          for p in $BROKEN_KMODS; do
-            sed -i -E "/^CONFIG_PACKAGE_${p}=(y|m)$/d" zwrt/.config
-            echo "# CONFIG_PACKAGE_${p} is not set" >> zwrt/.config
-          done
           cd zwrt
           make defconfig
           # 配置一致性自检:用与 toplevel.mk 相同的 conf + kconfig.pl 比对,
@@ -360,7 +347,7 @@ jobs:
       - name: Download sources
         working-directory: zwrt
         run: |
-          make download -j$(nproc) IGNORE_ERRORS=m
+          make download -j$(nproc)
           find dl -size -1024c -exec rm -f {} \;
 
       - name: Build firmware
@@ -372,28 +359,19 @@ jobs:
             CCACHE_DIR="$PWD/.ccache" ccache -z || true
           fi
           set -o pipefail
-          # IGNORE_ERRORS=m:OpenWrt 把仅 =m 的包列入 builddirs-ignore-compile,
-          # 它们编译失败只打印 ERROR 而不再 exit 1 中断整个 world。
-          # 这是 CONFIG_ALL_KMODS=y 的必需兜底 —— feed 里总有个别 out-of-tree
-          # kmod 跟不上 7.3.10 内核,逐个加黑名单永远打不完。
-          # 固件必需的 =y 包仍严格失败即停,镜像质量不受影响。
-          make -j$(nproc) IGNORE_ERRORS=m V=s 2>&1 | tee build.log || \
-            make -j1 IGNORE_ERRORS=m V=s 2>&1 | tee -a build.log
-          echo "===== 被忽略的 =m 包编译失败清单(仅这些 apk 缺失,不影响固件)====="
-          grep -E '^ *ERROR: package/.* failed to build' build.log | sort -u || true
+          make -j$(nproc) V=s 2>&1 | tee build.log || \
+            make -j1 V=s 2>&1 | tee -a build.log
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             echo "===== ccache 命中率统计 ====="
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
           fi
 
       - name: Diagnose build failure
-        if: always()
+        if: failure()
         run: |
           echo "===== 磁盘 / 内存 ====="
           df -h || true
           free -h || true
-          echo "===== 被忽略的 =m 包失败清单 ====="
-          grep -E '^ *ERROR: package/.* failed to build' zwrt/build.log 2>/dev/null | sort -u || true
           echo "===== 构建日志末尾 ====="
           tail -n 120 zwrt/build.log 2>/dev/null || true
           echo "===== 关键错误行 ====="
@@ -408,15 +386,6 @@ jobs:
           fi
           mkdir -p release
           find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
-          # 打包所有 kmod(bin/ 下全部 kmod-*.apk,含 target/packages 与 packages 仓)
-          mkdir -p release/kmods
-          find zwrt/bin -type f -name 'kmod-*.apk' -exec cp -f {} release/kmods/ \;
-          COUNT=$(find release/kmods -type f | wc -l)
-          echo "kmod packages: ${COUNT}"
-          if [ "${COUNT}" -gt 0 ]; then
-            tar -C release -cf - kmods | zstd -T0 -9 -o release/zwrt-all-kmods.tar.zst
-          fi
-          rm -rf release/kmods
           # ===== 四大代理插件及其依赖:单独打包,不装进固件 =====
           mkdir -p release/proxy-deps
           while read -r p; do
@@ -426,7 +395,7 @@ jobs:
           done < proxy-packages.txt
           PCOUNT=$(find release/proxy-deps -type f -name '*.apk' | wc -l)
           echo "proxy dependency packages: ${PCOUNT}"
-          # IGNORE_ERRORS=m 会静默跳过 =m 包失败,这里确保四个插件本体确实产出
+          # 确保四个插件本体确实产出(失败即停,避免交付缺件的依赖包)
           BAD=0
           for app in luci-app-openclash luci-app-passwall luci-app-homeproxy luci-app-ssr-plus; do
             if ! compgen -G "release/proxy-deps/${app}-*.apk" > /dev/null; then
@@ -444,7 +413,7 @@ jobs:
           注意:内核模块(kmod-*.apk)与本次编译的内核 vermagic 强绑定,
           只能装在与本固件同一提交编译出来的系统上。
           其中 lua / luci-compat / luci-lib-jsonc / luci-lua-runtime /
-          resolveip / ucode-mod-digest 及 6 个 kmod 属于共享通用依赖,
+          resolveip / ucode-mod-digest 及 kmod 类包属于共享通用依赖,
           固件里已自带,无需重复安装,留在本包中仅为离线备齐。
           本包不含 5 个 Rust 引擎(dns2socks-rust / shadow-tls /
           shadowsocks-rust-sslocal,ssserver / tuic-client):它们需要从源码
@@ -473,7 +442,7 @@ jobs:
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
             - Device: `zte_f7615mv30` (ZTE ZXHN F7615MV30 / ZX279133)
             - Theme: `footstrap` (default), `design` excluded
-            - All kmods: `zwrt-all-kmods.tar.zst` (CONFIG_ALL_KMODS=y;少量不兼容 7.3 内核的 =m 包由 IGNORE_ERRORS=m 自动跳过,详见构建日志的失败清单)
+            - Kmods: 仅机型默认与依赖所需(不启用 CONFIG_ALL_KMODS)
             - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;不含 5 个 Rust 引擎(需自举 rustc)
             - Rust host: `RUBY_ENABLE_YJIT` 关闭,rust/host 不再被拉起
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
