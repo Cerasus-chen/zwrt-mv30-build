@@ -188,6 +188,7 @@ jobs:
           kcptun-client
           kmod-inet-diag
           kmod-ipt-nat
+          kmod-netlink-diag
           kmod-nf-reject
           kmod-nf-reject6
           kmod-nft-nat
@@ -202,6 +203,10 @@ jobs:
           luci-app-passwall
           luci-app-ssr-plus
           luci-compat
+          luci-i18n-base-zh-cn
+          luci-i18n-homeproxy-zh-cn
+          luci-i18n-passwall-zh-cn
+          luci-i18n-ssr-plus-zh-cn
           luci-lib-jsonc
           luci-lua-runtime
           lyaml
@@ -237,6 +242,12 @@ jobs:
           xray-core
           xray-plugin
           PKGEOF
+          # 中文包说明:luci.mk 把 HIDDEN:=1 的 luci-i18n-*-zh-cn 默认设为
+          #   LUCI_LANG_zh_Hans||(ALL&&m),本配置两者都未开,默认不编译。
+          # 故上面显式列出 4 个包名,走统一 =m 降级 + apk 收集流程,
+          # 不用 CONFIG_LUCI_LANG_zh_Hans=y(那会把全部语言包拉成 =y 进固件)。
+          # OpenClash 例外:其 Makefile 自建,在 Build/Prepare 里用 po2lmo
+          # 把 po/zh-cn/openclash.zh-cn.po 直接编进主包,无需 i18n 包。
           # ===== 关键:所有降级必须在 make defconfig 之前完成 =====
           # defconfig 之后再改 .config 会让 Kconfig 结果与配置不一致,
           # 后续每个 make 都会报 "your configuration is out of sync"
@@ -313,9 +324,9 @@ jobs:
           # 也不影响诉求:四大插件本体与全部引擎仍为 =m,且 =y 的包照样产出 apk 供打包。
           # 因此只对"引擎/插件类"仍为 =y 的情况报错,共享依赖列入白名单。
           ALLOW_Y="$KEEP_Y \
-            kmod-nf-reject kmod-nf-reject6 kmod-nft-nat kmod-nft-socket \
-            kmod-nft-tproxy kmod-tun lua luci-compat luci-lib-jsonc \
-            luci-lua-runtime resolveip ucode-mod-digest"
+            kmod-netlink-diag kmod-nf-reject kmod-nf-reject6 kmod-nft-nat \
+            kmod-nft-socket kmod-nft-tproxy kmod-tun lua luci-compat \
+            luci-lib-jsonc luci-lua-runtime resolveip ucode-mod-digest"
           BAD=0
           while read -r p; do
             [ -z "$p" ] && continue
@@ -403,14 +414,35 @@ jobs:
               echo "::error::${app} 的 apk 未产出,请查看 build.log 里该包的失败原因"; BAD=1
             fi
           done
+          # HomeProxy 的关键依赖:sing-box(full) 硬依赖 kmod-netlink-diag,
+          # 缺了它 apk 解析依赖会失败,导致 HomeProxy 装不上
+          for dep in sing-box kmod-netlink-diag kmod-inet-diag kmod-tun; do
+            if ! compgen -G "release/proxy-deps/${dep}-*.apk" > /dev/null; then
+              echo "::error::${dep} 的 apk 未产出,HomeProxy 依赖链不完整"; BAD=1
+            fi
+          done
+          # 中文语言包(PassWall / HomeProxy / SSR-Plus 由 luci.mk 生成)
+          for dep in luci-i18n-base-zh-cn luci-i18n-homeproxy-zh-cn \
+                     luci-i18n-passwall-zh-cn luci-i18n-ssr-plus-zh-cn; do
+            if ! compgen -G "release/proxy-deps/${dep}-*.apk" > /dev/null; then
+              echo "::error::${dep} 的 apk 未产出,插件界面将没有中文"; BAD=1
+            fi
+          done
           [ "$BAD" -eq 0 ] || exit 1
           find release/proxy-deps -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort > release/proxy-deps/MANIFEST.txt
           cat > release/proxy-deps/INSTALL.txt <<'EOF'
           把本目录整个上传到设备(如 /tmp/proxy-deps)后执行:
             apk add --allow-untrusted /tmp/proxy-deps/*.apk
-          或按需只装某个插件及其依赖,例如:
+          或按需只装某个插件及其依赖,例如 HomeProxy 至少要带齐:
             apk add --allow-untrusted /tmp/proxy-deps/luci-app-homeproxy-*.apk \
-                                      /tmp/proxy-deps/sing-box-*.apk
+                                      /tmp/proxy-deps/sing-box-*.apk \
+                                      /tmp/proxy-deps/kmod-netlink-diag-*.apk \
+                                      /tmp/proxy-deps/kmod-inet-diag-*.apk \
+                                      /tmp/proxy-deps/kmod-tun-*.apk
+          (sing-box full 版硬依赖 kmod-netlink-diag,缺它 apk 会拒绝安装 HomeProxy)
+          中文:本包含 luci-i18n-{base,homeproxy,passwall,ssr-plus}-zh-cn,
+          装完到 LuCI「系统 → 语言与界面」把语言切到「简体中文」即可;
+          OpenClash 的中文已内建在主包里,不需要额外语言包。
           注意:内核模块(kmod-*.apk)与本次编译的内核 vermagic 强绑定,
           只能装在与本固件同一提交编译出来的系统上。
           其中 lua / luci-compat / luci-lib-jsonc / luci-lua-runtime /
@@ -444,7 +476,7 @@ jobs:
             - Device: `zte_f7615mv30` (ZTE ZXHN F7615MV30 / ZX279133)
             - Theme: `footstrap` (default), `design` excluded
             - Kmods: 仅机型默认与依赖所需(不启用 CONFIG_ALL_KMODS)
-            - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;不含 5 个 Rust 引擎(需自举 rustc)
+            - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;含 4 个 `luci-i18n-*-zh-cn` 中文包(OpenClash 中文已内建),不含 5 个 Rust 引擎(需自举 rustc)
             - Rust host: `RUBY_ENABLE_YJIT` 关闭,rust/host 不再被拉起
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
           files: release/*
