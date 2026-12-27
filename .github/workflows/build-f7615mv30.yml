@@ -15,9 +15,10 @@ on:
         description: "编译 5 个 Rust 引擎(需从源码自举 rustc,极易因资源不足失败,默认关)"
         type: boolean
         default: false
-  # 如需每周自动同步上游最新代码(北京时间周一 04:00),取消下面两行注释:
-  # schedule:
-  #   - cron: "0 20 * * 0"
+  # 每周自动编译:北京时间周一 04:00 == UTC 周日 20:00(GitHub cron 固定按 UTC)
+  # schedule 只在默认分支生效;仓库连续 60 天无任何活动会被 GitHub 自动暂停
+  schedule:
+    - cron: "0 20 * * 0"
 
 permissions:
   contents: write
