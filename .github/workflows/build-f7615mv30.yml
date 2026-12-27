@@ -68,8 +68,19 @@ jobs:
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          # 上游 ZWRT 版本号:include/version.mk 里 VERSION_NUMBER 的 fallback
+          # (CONFIG_VERSION_NUMBER 是 string 且无 default,故实际取该值,形如 25.12-SNAPSHOT)
+          ZWRT_VERSION=$(grep -m1 '^VERSION_NUMBER:=\$(if' zwrt/include/version.mk \
+            | sed 's/^.*,//; s/)$//')
+          [ -n "$ZWRT_VERSION" ] || ZWRT_VERSION="25.12-SNAPSHOT"
+          VERSION="${ZWRT_VERSION}-${SHA}"
+          PREFIX="ZWRT-F7615MV30-${VERSION}"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "tag=zwrt-f7615mv30-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "tag=${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "Release/tag/asset prefix: ${PREFIX}"
 
       # 必须在 git clone 之后恢复缓存,否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
@@ -405,6 +416,8 @@ jobs:
             zwrt/build.log 2>/dev/null | tail -n 60 || true
 
       - name: Collect artifacts
+        env:
+          PREFIX: ${{ steps.zwrt.outputs.prefix }}
         run: |
           # 校验:四大插件绝不能出现在固件配置里(只能 =m)
           if grep -qE '^CONFIG_PACKAGE_luci-app-(openclash|passwall|homeproxy|ssr-plus)=y' zwrt/.config; then
@@ -478,6 +491,49 @@ jobs:
             tar -C release -cf - proxy-deps | zstd -T0 -9 -o release/zwrt-proxy-deps.tar.zst
           fi
           rm -rf release/proxy-deps
+          # ===== 资产统一命名:ZWRT-<设备名>-<上游版本>-<短SHA>-<类型名> =====
+          # 去掉原文件名里的 zwrt-zte-zx279133-zte_f7615mv30- / zwrt- 冗余前缀,
+          # 得到 sysupgrade.bin / initramfs.itb / proxy-deps.tar.zst 这类短类型名。
+          # 元数据(sha256sums / *.json / *.manifest / *.buildinfo)保持原名,
+          # 避免破坏内部引用;sha256sums 里的固件名按映射同步改写以便校验。
+          cd release
+          : > /tmp/rename.map
+          for f in *; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              sha256sums|*.manifest|*.buildinfo|*.json) continue ;;
+            esac
+            short="${f#zwrt-zte-zx279133-zte_f7615mv30-}"
+            short="${short#zwrt-}"
+            short="${short#squashfs-}"
+            new="${PREFIX}-${short}"
+            if [ -e "$new" ]; then new="${PREFIX}-${f}"; fi
+            if [ -e "$new" ]; then
+              echo "::error::资产命名冲突: ${f}"; exit 1
+            fi
+            mv -v "$f" "$new"
+            printf '%s\t%s\n' "$f" "$new" >> /tmp/rename.map
+          done
+          if [ -f sha256sums ]; then
+            python3 - /tmp/rename.map <<'PY'
+          import sys
+          mapping = dict(line.rstrip('\n').split('\t', 1)
+                         for line in open(sys.argv[1]) if line.strip())
+          out = []
+          for line in open('sha256sums'):
+              parts = line.rstrip('\n').split(None, 1)
+              if len(parts) == 2:
+                  name = parts[1].lstrip('*')
+                  if name in mapping:
+                      sep = ' *' if parts[1].startswith('*') else '  '
+                      out.append(parts[0] + sep + mapping[name])
+                      continue
+              out.append(line.rstrip('\n'))
+          open('sha256sums', 'w').write('\n'.join(out) + '\n')
+          PY
+          fi
+          rm -f /tmp/rename.map
+          cd ..
           ls -lh release/
 
       - name: Upload firmware artifact
@@ -491,14 +547,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.zwrt.outputs.tag }}
-          name: "ZWRT F7615MV30 ${{ steps.zwrt.outputs.tag }}"
+          name: ${{ steps.zwrt.outputs.tag }}
           body: |
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Version: `${{ steps.zwrt.outputs.version }}` (upstream `VERSION_NUMBER` + short SHA)
             - Device: `zte_f7615mv30` (ZTE ZXHN F7615MV30 / ZX279133)
+            - Naming: Release / tag / assets share prefix `${{ steps.zwrt.outputs.prefix }}`; metadata files (sha256sums, *.json, *.manifest, *.buildinfo) keep their original names
             - Theme: `footstrap` (default), `design` excluded
             - Kmods: 仅机型默认与依赖所需(不启用 CONFIG_ALL_KMODS)
             - Filesystems (in firmware): FAT32 / exFAT / XFS / HFS / HFS+ / NTFS(ntfs3 读写) / Btrfs(含 btrfs-progs)
-            - Proxy deps (NOT installed): `zwrt-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;含 4 个 `luci-i18n-*-zh-cn` 中文包(OpenClash 中文已内建),不含 5 个 Rust 引擎(需自举 rustc)
+            - Proxy deps (NOT installed): `${{ steps.zwrt.outputs.prefix }}-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;含 4 个 `luci-i18n-*-zh-cn` 中文包(OpenClash 中文已内建),不含 5 个 Rust 引擎(需自举 rustc)
             - Rust host: `RUBY_ENABLE_YJIT` 关闭,rust/host 不再被拉起
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
           files: release/*
