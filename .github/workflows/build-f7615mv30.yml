@@ -90,10 +90,15 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-f7615mv30-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+            !zwrt/dl/go-mod-cache
+          # 不缓存 go-mod-cache:Go 模块缓存曾被恢复成"解压不完整"的半成品
+          # (模块目录缺 internal/ 子包),导致 sing-box 报一片
+          # "no required module provides package"。改为每次编译现场下载。
+          # key 前缀带 v2,避免 restore-keys 命中旧的含坏缓存的归档。
+          key: zwrt-f7615mv30-dl-v2-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-f7615mv30-ccache-${{ hashFiles('configs/**') }}-
-            zwrt-f7615mv30-ccache-
+            zwrt-f7615mv30-dl-v2-${{ hashFiles('configs/**') }}-
+            zwrt-f7615mv30-dl-v2-
 
       - name: Add custom feeds / plugins
         working-directory: zwrt
@@ -393,6 +398,8 @@ jobs:
       - name: Download sources
         working-directory: zwrt
         run: |
+          # 清掉可能从旧缓存恢复来的、解压不完整的 Go 模块缓存
+          rm -rf dl/go-mod-cache
           make download -j$(nproc)
           find dl -size -1024c -exec rm -f {} \;
 
@@ -405,8 +412,17 @@ jobs:
             CCACHE_DIR="$PWD/.ccache" ccache -z || true
           fi
           set -o pipefail
-          make -j$(nproc) V=s 2>&1 | tee build.log || \
-            make -j1 V=s 2>&1 | tee -a build.log
+          if ! { make -j$(nproc) V=s 2>&1 | tee build.log || \
+                 make -j1 V=s 2>&1 | tee -a build.log; }; then
+            # Go 模块缓存偶发解压不完整(缺 internal/ 子包),清掉后只重编失败包
+            if grep -q 'no required module provides package' build.log; then
+              echo "::warning::Go 模块缓存不完整,清理 dl/go-mod-cache 后重试"
+              rm -rf dl/go-mod-cache
+              make -j1 V=s 2>&1 | tee -a build.log
+            else
+              exit 1
+            fi
+          fi
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             echo "===== ccache 命中率统计 ====="
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
