@@ -143,6 +143,10 @@ jobs:
           # 不用 CONFIG_LUCI_LANG_zh_Hans=y(会把 feed 里全部语言包拉成 =y)
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
 
+          # ===== 常用测速工具(原 packages feed 的 net/iperf3)=====
+          # nossl variant,DEPENDS +libiperf3 自动带出;不要与 iperf3-ssl 同勾(CONFLICTS)
+          CONFIG_PACKAGE_iperf3=y
+
           # ===== 不编译全部内核模块 =====
           # 全量 kmod 会拉进大量与 7.3.10 内核不同步的 out-of-tree 驱动,
           # 连固件必需的 mac80211 都会被拖垮;只编译机型默认 + 依赖所需的 kmod
@@ -315,7 +319,7 @@ jobs:
             echo "${c}=y" >> zwrt/.config
           done
           # 无论配置来源(含 configs/my.config),都确保以下包开启
-          for pkg in luci-theme-footstrap luci-i18n-base-zh-cn \
+          for pkg in luci-theme-footstrap luci-i18n-base-zh-cn iperf3 \
                      luci-app-zte-iptv zte-iptv-omcproxy \
                      zte-iptv-msd luci-app-zmesh luci-app-easytier easytier \
                      kmod-fs-vfat kmod-fs-exfat kmod-fs-xfs \
@@ -324,7 +328,7 @@ jobs:
             grep -q "^CONFIG_PACKAGE_${pkg}=y" zwrt/.config || echo "CONFIG_PACKAGE_${pkg}=y" >> zwrt/.config
           done
           # 强制排除 design / mcfast / fwupdate,即使外部 config 里勾了也不打包
-          sed -i -E '/^CONFIG_PACKAGE_(luci-theme-design|mcfast|luci-app-fwupdate)=y$/d' zwrt/.config
+          sed -i -E '/^CONFIG_PACKAGE_(luci-theme-design|mcfast|luci-app-fwupdate|iperf3-ssl)=(y|m)$/d' zwrt/.config
           grep -q '^# CONFIG_PACKAGE_luci-theme-design is not set' zwrt/.config || \
             echo '# CONFIG_PACKAGE_luci-theme-design is not set' >> zwrt/.config
           # 强制不编译全部 kmod,即使外部 config 里勾了也剔除
@@ -455,6 +459,8 @@ jobs:
           done
           grep -q '^CONFIG_PACKAGE_btrfs-progs=y' zwrt/.config || {
             echo "::error::btrfs-progs 未编入固件"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_iperf3=y' zwrt/.config || {
+            echo "::error::iperf3 未编入固件"; exit 1; }
           mkdir -p release
           find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
           # ===== 四大代理插件及其依赖:单独打包,不装进固件 =====
@@ -586,6 +592,7 @@ jobs:
             - Kmods: 仅机型默认与依赖所需(不启用 CONFIG_ALL_KMODS)
             - Filesystems (in firmware): FAT32 / exFAT / XFS / HFS / HFS+ / NTFS(ntfs3 读写) / Btrfs(含 btrfs-progs)
             - LuCI language: `luci-i18n-base-zh-cn` in firmware (default Chinese UI)
+            - Tools (in firmware): `iperf3` (nossl), `btrfs-progs`
             - Proxy deps (NOT installed): `${{ steps.zwrt.outputs.prefix }}-proxy-deps.tar.zst` — OpenClash / PassWall / HomeProxy / SSR-Plus 及其依赖,均为 `=m` 只打包不进固件;含 3 个插件 `luci-i18n-*-zh-cn` 中文包(OpenClash 中文已内建),不含 5 个 Rust 引擎(需自举 rustc)
             - Rust host: `RUBY_ENABLE_YJIT` 关闭,rust/host 不再被拉起
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
